@@ -18,6 +18,21 @@ from modules.processor import (
     buat_zip_semua_laporan,
     get_hari_ini_wib
 )
+from modules.benang_pembersih import (
+    bersihkan_data_pbp,
+    bersihkan_data_mutasi_erp,
+    bersihkan_data_memphis_sc,
+    gabung_catatan_ganda
+)
+from modules.benang_proses import (
+    proses_semua_pengecekan_benang,
+    buat_excel_pbp_vs_rpbp,
+    buat_excel_memphis_vs_rpbp,
+    buat_excel_pbp_dyeing_vs_rpbp,
+    buat_excel_rpbp_vs_pg_dyeing,
+    buat_excel_ringkasan_alur_benang,
+    buat_zip_laporan_benang
+)
 import base64
 
 st.set_page_config(
@@ -162,6 +177,7 @@ st.markdown("""
     </div>
 """, unsafe_allow_html=True)
 
+# Session State Menu Lama (Cross Check Data)
 for state_key in [
     'df_hasil_crosscheck', 'df_pibc_bersih', 'df_pg_bersih', 'df_mesin_bersih',
     'df_log_duplikat', 'peringatan_duplikasi', 'paket_unduhan', 'stempel_tanggal'
@@ -169,9 +185,17 @@ for state_key in [
     if state_key not in st.session_state:
         st.session_state[state_key] = None
 
-st.sidebar.markdown("### ⚡ Navigasi Menu")
-menu = st.sidebar.selectbox("Pilih Menu", ["Cross Check Data"])
+# Session State Menu Baru (Pengecekan Alur Benang)
+for state_key in ['benang_hasil', 'benang_catatan_ganda', 'benang_paket_unduhan']:
+    if state_key not in st.session_state:
+        st.session_state[state_key] = None
 
+st.sidebar.markdown("### ⚡ Navigasi Menu")
+menu = st.sidebar.selectbox("Pilih Menu", ["Cross Check Data", "Pengecekan Alur Benang"])
+
+# ==============================================================================
+# MENU 1: CROSS CHECK DATA (SISTEM LAMA — 100% UTUH)
+# ==============================================================================
 if menu == "Cross Check Data":
     st.subheader("Upload Dokumen Master Data")
     
@@ -351,3 +375,176 @@ if menu == "Cross Check Data":
             key="btn_download_zip",
             use_container_width=True
         )
+
+# ==============================================================================
+# MENU 2: PENGECEKAN ALUR BENANG (MODUL BARU — TERPISAH TOTAL DARI MENU 1)
+# ==============================================================================
+elif menu == "Pengecekan Alur Benang":
+    st.subheader("Upload Data Pengecekan Alur Benang (Hulu ke Hilir)")
+    st.caption("Cukup upload file satu kali di bawah ini — sistem otomatis memilah dan mengecek Pos 1 s/d Pos 4 sekaligus.")
+
+    col_b1, col_b2, col_b3 = st.columns(3)
+    with col_b1:
+        upload_pbp = st.file_uploader(
+            "1. Data Permintaan (PBP) — Bisa Banyak File",
+            type=["xlsx", "xls"],
+            accept_multiple_files=True,
+            key="up_benang_pbp"
+        )
+    with col_b2:
+        upload_erp = st.file_uploader(
+            "2. Data Mutasi ERP (Gabungan RPBP & PG) — Bisa Banyak File",
+            type=["xlsx", "xls"],
+            accept_multiple_files=True,
+            key="up_benang_erp"
+        )
+    with col_b3:
+        upload_memphis_sc = st.file_uploader(
+            "3. Data Timbangan Memphis Softcone (Opsional)",
+            type=["xlsx", "xls"],
+            accept_multiple_files=True,
+            key="up_benang_memphis_sc"
+        )
+
+    pisahkan_rute_dyeing = st.checkbox(
+        "Pisahkan rute Permintaan Dyeing STI ↔ Realisasi Softcone ke pengecekan kelengkapan item saja (Pos 3)",
+        value=True,
+        key="cek_pisahkan_dyeing"
+    )
+
+    if st.button("Proses Pengecekan Alur Benang", type="primary", key="btn_proses_benang"):
+        if upload_erp or upload_pbp:
+            with st.spinner("Sedang membersihkan data, mengecek duplikat, dan memproses seluruh pos pengecekan benang..."):
+                df_pbp_bersih, log_pbp = bersihkan_data_pbp(upload_pbp)
+                df_erp_bersih, log_erp = bersihkan_data_mutasi_erp(upload_erp)
+                df_mem_bersih, log_mem = bersihkan_data_memphis_sc(upload_memphis_sc)
+                df_catatan_ganda = gabung_catatan_ganda([log_pbp, log_erp, log_mem])
+
+                hasil_benang = proses_semua_pengecekan_benang(
+                    df_pbp_bersih, df_erp_bersih, df_mem_bersih, pisahkan_rute_dyeing
+                )
+
+                tgl_str = get_hari_ini_wib().strftime("%Y%m%d")
+                nama_b1 = f"Pos1_Cek_PBP_vs_RPBP_{tgl_str}.xlsx"
+                nama_b2 = f"Pos2_Cek_Memphis_SC_vs_RPBP_{tgl_str}.xlsx"
+                nama_b3 = f"Pos3_Cek_Item_PBP_Dyeing_vs_RPBP_SC_{tgl_str}.xlsx"
+                nama_b4 = f"Pos4_Cek_RPBP_SC_vs_PG_Mesin_Dyeing_{tgl_str}.xlsx"
+                nama_b5 = f"Ringkasan_Alur_Benang_Menyeluruh_{tgl_str}.xlsx"
+
+                bytes_b1 = buat_excel_pbp_vs_rpbp(hasil_benang)
+                bytes_b2 = buat_excel_memphis_vs_rpbp(hasil_benang)
+                bytes_b3 = buat_excel_pbp_dyeing_vs_rpbp(hasil_benang)
+                bytes_b4 = buat_excel_rpbp_vs_pg_dyeing(hasil_benang)
+                bytes_b5 = buat_excel_ringkasan_alur_benang(hasil_benang, df_catatan_ganda)
+                bytes_bzip = buat_zip_laporan_benang({
+                    nama_b5: bytes_b5,
+                    nama_b1: bytes_b1,
+                    nama_b2: bytes_b2,
+                    nama_b3: bytes_b3,
+                    nama_b4: bytes_b4
+                })
+
+                st.session_state['benang_hasil'] = hasil_benang
+                st.session_state['benang_catatan_ganda'] = df_catatan_ganda
+                st.session_state['benang_paket_unduhan'] = {
+                    'pos1': (nama_b1, bytes_b1),
+                    'pos2': (nama_b2, bytes_b2),
+                    'pos3': (nama_b3, bytes_b3),
+                    'pos4': (nama_b4, bytes_b4),
+                    'ringkasan': (nama_b5, bytes_b5),
+                    'zip': (f"Paket_Laporan_Alur_Benang_{tgl_str}.zip", bytes_bzip)
+                }
+
+                st.success("Pengecekan alur benang selesai sepenuhnya!")
+        else:
+            st.warning("Mohon upload minimal Data Mutasi ERP (RPBP & PG) atau Data PBP terlebih dahulu.")
+
+    if st.session_state['benang_hasil'] is not None:
+        hasil_b = st.session_state['benang_hasil']
+        df_ganda_b = st.session_state['benang_catatan_ganda']
+        paket_b = st.session_state['benang_paket_unduhan']
+
+        if df_ganda_b is not None and not df_ganda_b.empty:
+            st.warning(f"Ditemukan {len(df_ganda_b)} kode transaksi ganda lintas file (otomatis dibersihkan dengan mengambil versi file terakhir).")
+            with st.expander("🔍 Lihat Catatan Data Ganda yang Dibersihkan"):
+                st.dataframe(df_ganda_b, use_container_width=True)
+
+        st.markdown("---")
+        st.subheader("Ringkasan Hasil Pengecekan")
+        st.dataframe(hasil_b['ringkasan_pos'], use_container_width=True)
+
+        tab_alur, tab_p1, tab_p2, tab_p3, tab_p4 = st.tabs([
+            "Ringkasan Perjalanan Benang",
+            "Pos 1: PBP vs RPBP",
+            "Pos 2: Memphis SC vs RPBP",
+            "Pos 3: Item Dyeing vs SC",
+            "Pos 4: RPBP SC vs PG Dyeing"
+        ])
+        with tab_alur:
+            st.dataframe(hasil_b['ringkasan_perjalanan'], use_container_width=True)
+        with tab_p1:
+            st.dataframe(hasil_b['pos1_rekap'], use_container_width=True)
+        with tab_p2:
+            st.dataframe(hasil_b['pos2_rekap'], use_container_width=True)
+        with tab_p3:
+            st.dataframe(hasil_b['pos3_rekap'], use_container_width=True)
+        with tab_p4:
+            st.dataframe(hasil_b['pos4_rekap'], use_container_width=True)
+
+        st.markdown("---")
+        st.subheader("Pusat Unduhan Laporan Alur Benang")
+        c_dl1, c_dl2 = st.columns(2)
+        c_dl3, c_dl4 = st.columns(2)
+
+        with c_dl1:
+            st.download_button(
+                label="📥 Unduh Pos 1: PBP vs RPBP (Lintas Gudang)",
+                data=paket_b['pos1'][1],
+                file_name=paket_b['pos1'][0],
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="dl_benang_pos1"
+            )
+        with c_dl2:
+            st.download_button(
+                label="📥 Unduh Pos 2: Timbangan Memphis SC vs RPBP",
+                data=paket_b['pos2'][1],
+                file_name=paket_b['pos2'][0],
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="dl_benang_pos2"
+            )
+        with c_dl3:
+            st.download_button(
+                label="📥 Unduh Pos 3: Cek Item Dyeing STI vs Softcone",
+                data=paket_b['pos3'][1],
+                file_name=paket_b['pos3'][0],
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="dl_benang_pos3"
+            )
+        with c_dl4:
+            st.download_button(
+                label="📥 Unduh Pos 4: RPBP Softcone vs PG Mesin Dyeing",
+                data=paket_b['pos4'][1],
+                file_name=paket_b['pos4'][0],
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="dl_benang_pos4"
+            )
+
+        c_dl5, c_dl6 = st.columns(2)
+        with c_dl5:
+            st.download_button(
+                label="📊 Unduh Ringkasan Perjalanan Benang & KPI",
+                data=paket_b['ringkasan'][1],
+                file_name=paket_b['ringkasan'][0],
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="dl_benang_ringkasan",
+                use_container_width=True
+            )
+        with c_dl6:
+            st.download_button(
+                label="📦 Unduh Semua Laporan Alur Benang (.ZIP)",
+                data=paket_b['zip'][1],
+                file_name=paket_b['zip'][0],
+                mime="application/zip",
+                key="dl_benang_zip",
+                use_container_width=True
+            )
