@@ -1,5 +1,7 @@
 import streamlit as st
 import pandas as pd
+import gc
+import base64
 from modules.cleaner import (
     KOLOM_LOG_DUPLIKAT,
     bersihkan_master_mb,
@@ -18,22 +20,6 @@ from modules.processor import (
     buat_zip_semua_laporan,
     get_hari_ini_wib
 )
-from modules.benang_pembersih import (
-    bersihkan_data_pbp,
-    bersihkan_data_mutasi_erp,
-    bersihkan_data_memphis_sc,
-    gabung_catatan_ganda
-)
-from modules.benang_proses import (
-    proses_semua_pengecekan_benang,
-    buat_excel_pbp_vs_rpbp,
-    buat_excel_memphis_vs_rpbp,
-    buat_excel_pbp_dyeing_vs_rpbp,
-    buat_excel_rpbp_vs_pg_dyeing,
-    buat_excel_ringkasan_alur_benang,
-    buat_zip_laporan_benang
-)
-import base64
 
 st.set_page_config(
     page_title="Data Control Dyeing (DCD)",
@@ -177,16 +163,11 @@ st.markdown("""
     </div>
 """, unsafe_allow_html=True)
 
-# Session State Menu Lama (Cross Check Data)
 for state_key in [
-    'df_hasil_crosscheck', 'df_pibc_bersih', 'df_pg_bersih', 'df_mesin_bersih',
-    'df_log_duplikat', 'peringatan_duplikasi', 'paket_unduhan', 'stempel_tanggal'
+    'df_hasil_preview', 'total_baris_hasil', 'df_log_duplikat',
+    'peringatan_duplikasi', 'paket_unduhan', 'stempel_tanggal',
+    'benang_hasil', 'benang_catatan_ganda', 'benang_paket_unduhan'
 ]:
-    if state_key not in st.session_state:
-        st.session_state[state_key] = None
-
-# Session State Menu Baru (Pengecekan Alur Benang)
-for state_key in ['benang_hasil', 'benang_catatan_ganda', 'benang_paket_unduhan']:
     if state_key not in st.session_state:
         st.session_state[state_key] = None
 
@@ -194,7 +175,7 @@ st.sidebar.markdown("### ⚡ Navigasi Menu")
 menu = st.sidebar.selectbox("Pilih Menu", ["Cross Check Data", "Pengecekan Alur Benang"])
 
 # ==============================================================================
-# MENU 1: CROSS CHECK DATA (SISTEM LAMA — 100% UTUH)
+# MENU 1: CROSS CHECK DATA (HEMAT RAM + MODE STREAMING)
 # ==============================================================================
 if menu == "Cross Check Data":
     st.subheader("Upload Dokumen Master Data")
@@ -209,7 +190,12 @@ if menu == "Cross Check Data":
         
     if st.button("Proses Data Sekarang", type="primary"):
         if uploaded_mb and uploaded_pibc:
-            with st.spinner("Sedang membersihkan, mengecek duplikat, memproses audit 3 arah, dan menyiapkan laporan Excel..."):
+            # Bersihkan cache lama dari RAM sebelum memulai proses baru
+            for k_clear in ['df_hasil_preview', 'df_log_duplikat', 'paket_unduhan', 'peringatan_duplikasi']:
+                st.session_state[k_clear] = None
+            gc.collect()
+
+            with st.spinner("Sedang membersihkan data, mengecek duplikat, memproses audit 3 arah, dan menyiapkan laporan Excel..."):
                 peringatan_list = []
                 log_parts = []
 
@@ -231,8 +217,12 @@ if menu == "Cross Check Data":
                     df_bersih = bersihkan_master_mb(file_mb)
                     df_siap = siapkan_kolom_standar(df_bersih)
                     list_tuple_mb.append((fname_mb, df_siap))
+                    del df_bersih
 
                 df_final_mb, df_log_mb, duplikat_mb_map = deduplikasi_lintas_file_mb(list_tuple_mb)
+                del list_tuple_mb
+                gc.collect()
+
                 if not df_log_mb.empty:
                     log_parts.append(df_log_mb)
 
@@ -272,6 +262,8 @@ if menu == "Cross Check Data":
                 df_hasil = jalankan_proses_crosscheck(
                     df_final_mb, df_pibc_bersih, df_pg_bersih, df_mesin_bersih, duplikat_mb_map
                 )
+                del df_final_mb, df_mesin_bersih
+                gc.collect()
 
                 tgl_str = get_hari_ini_wib().strftime("%Y%m%d")
                 nama_f1 = f"Hasil_Crosscheck_DCD_Lengkap_{tgl_str}.xlsx"
@@ -289,11 +281,10 @@ if menu == "Cross Check Data":
                     nama_f3: bytes_pibc,
                     nama_f4: bytes_pg
                 })
-                
-                st.session_state['df_hasil_crosscheck'] = df_hasil
-                st.session_state['df_pibc_bersih'] = df_pibc_bersih
-                st.session_state['df_pg_bersih'] = df_pg_bersih
-                st.session_state['df_mesin_bersih'] = df_mesin_bersih
+
+                # Simpan hanya preview maks 1.000 baris di RAM (file Excel tetap 100% utuh)
+                st.session_state['total_baris_hasil'] = len(df_hasil)
+                st.session_state['df_hasil_preview'] = df_hasil.head(1000).copy()
                 st.session_state['df_log_duplikat'] = df_log_duplikat
                 st.session_state['peringatan_duplikasi'] = peringatan_list
                 st.session_state['stempel_tanggal'] = tgl_str
@@ -304,13 +295,17 @@ if menu == "Cross Check Data":
                     'pg': (nama_f4, bytes_pg),
                     'zip': (f"Paket_Laporan_Audit_DCD_{tgl_str}.zip", bytes_zip)
                 }
+
+                del df_hasil, df_pibc_bersih, df_pg_bersih
+                gc.collect()
                 
                 st.success("Proses pengecekan selesai sepenuhnya!")
         else:
             st.warning("Mohon upload setidaknya file Master MB dan Master Memphis (PIBC) terlebih dahulu.")
 
-    if st.session_state['df_hasil_crosscheck'] is not None:
-        df_hasil = st.session_state['df_hasil_crosscheck']
+    if st.session_state['df_hasil_preview'] is not None:
+        df_preview = st.session_state['df_hasil_preview']
+        tot_baris = st.session_state.get('total_baris_hasil') or len(df_preview)
         df_log_dup = st.session_state.get('df_log_duplikat')
         paket = st.session_state['paket_unduhan']
         peringatan = st.session_state.get('peringatan_duplikasi') or []
@@ -324,7 +319,9 @@ if menu == "Cross Check Data":
 
         st.markdown("---")
         st.subheader("Tabel Hasil Cross Check Data")
-        st.dataframe(df_hasil, use_container_width=True)
+        if tot_baris > len(df_preview):
+            st.caption(f"Menampilkan {len(df_preview):,} baris pertama dari total {tot_baris:,} baris agar tampilan tetap ringan. Seluruh {tot_baris:,} baris tersedia lengkap pada file Excel di bawah.")
+        st.dataframe(df_preview, use_container_width=True)
         
         st.subheader("Pusat Unduhan (Download Center)")
         col_dl1, col_dl2 = st.columns(2)
@@ -377,9 +374,25 @@ if menu == "Cross Check Data":
         )
 
 # ==============================================================================
-# MENU 2: PENGECEKAN ALUR BENANG (MODUL BARU — TERPISAH TOTAL DARI MENU 1)
+# MENU 2: PENGECEKAN ALUR BENANG (TERPISAH TOTAL DARI MENU 1)
 # ==============================================================================
 elif menu == "Pengecekan Alur Benang":
+    from modules.benang_pembersih import (
+        bersihkan_data_pbp,
+        bersihkan_data_mutasi_erp,
+        bersihkan_data_memphis_sc,
+        gabung_catatan_ganda
+    )
+    from modules.benang_proses import (
+        proses_semua_pengecekan_benang,
+        buat_excel_pbp_vs_rpbp,
+        buat_excel_memphis_vs_rpbp,
+        buat_excel_pbp_dyeing_vs_rpbp,
+        buat_excel_rpbp_vs_pg_dyeing,
+        buat_excel_ringkasan_alur_benang,
+        buat_zip_laporan_benang
+    )
+
     st.subheader("Upload Data Pengecekan Alur Benang (Hulu ke Hilir)")
     st.caption("Cukup upload file satu kali di bawah ini — sistem otomatis memilah dan mengecek Pos 1 s/d Pos 4 sekaligus.")
 
@@ -414,6 +427,10 @@ elif menu == "Pengecekan Alur Benang":
 
     if st.button("Proses Pengecekan Alur Benang", type="primary", key="btn_proses_benang"):
         if upload_erp or upload_pbp:
+            for k_clear in ['benang_hasil', 'benang_catatan_ganda', 'benang_paket_unduhan']:
+                st.session_state[k_clear] = None
+            gc.collect()
+
             with st.spinner("Sedang membersihkan data, mengecek duplikat, dan memproses seluruh pos pengecekan benang..."):
                 df_pbp_bersih, log_pbp = bersihkan_data_pbp(upload_pbp)
                 df_erp_bersih, log_erp = bersihkan_data_mutasi_erp(upload_erp)
@@ -444,7 +461,14 @@ elif menu == "Pengecekan Alur Benang":
                     nama_b4: bytes_b4
                 })
 
-                st.session_state['benang_hasil'] = hasil_benang
+                st.session_state['benang_hasil'] = {
+                    'ringkasan_pos': hasil_benang['ringkasan_pos'],
+                    'ringkasan_perjalanan': hasil_benang['ringkasan_perjalanan'].head(1000),
+                    'pos1_rekap': hasil_benang['pos1_rekap'].head(1000),
+                    'pos2_rekap': hasil_benang['pos2_rekap'].head(1000),
+                    'pos3_rekap': hasil_benang['pos3_rekap'].head(1000),
+                    'pos4_rekap': hasil_benang['pos4_rekap'].head(1000),
+                }
                 st.session_state['benang_catatan_ganda'] = df_catatan_ganda
                 st.session_state['benang_paket_unduhan'] = {
                     'pos1': (nama_b1, bytes_b1),
@@ -454,6 +478,9 @@ elif menu == "Pengecekan Alur Benang":
                     'ringkasan': (nama_b5, bytes_b5),
                     'zip': (f"Paket_Laporan_Alur_Benang_{tgl_str}.zip", bytes_bzip)
                 }
+
+                del df_pbp_bersih, df_erp_bersih, df_mem_bersih, hasil_benang
+                gc.collect()
 
                 st.success("Pengecekan alur benang selesai sepenuhnya!")
         else:
