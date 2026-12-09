@@ -1,8 +1,13 @@
 import pandas as pd
+import math
 import re
 import io
+import gc
 import zipfile
 from datetime import datetime, timezone, timedelta
+from openpyxl import Workbook
+from openpyxl.cell import WriteOnlyCell
+from openpyxl.utils import get_column_letter
 from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
 
 BARIS_DIABAIKAN = [
@@ -15,6 +20,26 @@ THIN_BLACK = Side(border_style='thin', color='FF000000')
 MED_BLACK = Side(border_style='medium', color='FF000000')
 CELL_BORDER = Border(left=THIN_BLACK, right=THIN_BLACK, top=THIN_BLACK, bottom=THIN_BLACK)
 HEADER_BORDER = Border(left=THIN_BLACK, right=THIN_BLACK, top=MED_BLACK, bottom=MED_BLACK)
+
+HEADER_FILL = PatternFill(start_color='FFD51C39', end_color='FFD51C39', fill_type='solid')
+HEADER_FONT = Font(color='FFFFFFFF', bold=True)
+HEADER_ALIGN = Alignment(horizontal='center', vertical='center', wrap_text=True)
+WRAP_ALIGN = Alignment(wrap_text=True, vertical='top')
+STD_ALIGN = Alignment(vertical='top')
+COLOR_FILLS = [
+    PatternFill(start_color=c, end_color=c, fill_type='solid')
+    for c in ['FFBDB2FF', 'FFFFCEE3', 'FFFDFFD2', 'FFCAEDFF']
+]
+
+WRAP_COLS = {
+    'Keterangan', 'Keterangan Lain', 'Keterangan_PG', 'PIBC_PG',
+    'Info dan Indikasi', 'Info Mesin',
+    'Cek Item (MB vs Memphis)', 'Cek Item (MB vs PG)', 'Cek Item (PG vs Memphis)',
+    'Status PIBC', 'Kode Transaksi PG', 'Rincian Benang', 'Cek Variant', 'Ext_PIBC',
+    'Kode PIBC Terdeteksi', 'Catatan Auditor', 'Detail Kesalahan & Seharusnya',
+    'Item Bermasalah', 'Keterangan Asli', 'Status di PG', 'Status Temuan PG',
+    'Jenis Duplikat', 'Tindakan Sistem', 'File Dihapus', 'File Dipakai'
+}
 
 def get_hari_ini_wib():
     wib = timezone(timedelta(hours=7))
@@ -199,10 +224,6 @@ def _gabung_info_indikasi(list_pesan):
     return " | ".join(dict.fromkeys(bersih))
 
 def cek_indikasi_double_input_pg(qty_pg, qty_mb, qty_memphis, pg_trans_gabung):
-    """
-    Mendeteksi indikasi double input PG jika Qty PG merupakan kelipatan bulat N >= 2
-    dari Qty MB (atau Qty Memphis) dengan toleransi pembulatan <= 0.01 * N GR.
-    """
     if qty_pg is None or qty_pg <= 0:
         return ""
 
@@ -450,7 +471,6 @@ def jalankan_proses_crosscheck(df_mb, df_pibc, df_pg, df_mesin=None, duplikat_mb
     keyword_selisih = ['AVALAN', 'CROCHET', 'KOR', 'KOR ROMBE', 'KOLONG', 'REEBOK', 'ROLL', 'TALI', 'KUR', 'AVL', 'CONS', 'CONE', 'CONES', 'HTC']
     duplikat_mb_map = duplikat_mb_map or {}
 
-    # 1. Lookup Master Data Mesin
     mesin_lookup = {}
     has_master_mesin = False
     if df_mesin is not None and not df_mesin.empty:
@@ -464,7 +484,6 @@ def jalankan_proses_crosscheck(df_mb, df_pibc, df_pg, df_mesin=None, duplikat_mb
                 if m_key:
                     mesin_lookup[m_key] = j_val
 
-    # 2. Indexing Master Memphis (Kunci Utama: No. Ticket)
     pibc_available_keys = set()
     pibc_lookup_act = {}
     pibc_lookup_tgt = {}
@@ -521,7 +540,6 @@ def jalankan_proses_crosscheck(df_mb, df_pibc, df_pg, df_mesin=None, duplikat_mb
                                 'label': _buat_label_item(kode_raw, nama_raw)
                             }
 
-    # 3. Indexing Master PG (Terkunci per Gudang)
     pg_available_keys_by_gudang = set()
     pg_lookup = {}
     pg_trans_lookup = {}
@@ -578,7 +596,6 @@ def jalankan_proses_crosscheck(df_mb, df_pibc, df_pg, df_mesin=None, duplikat_mb
                             'label': _buat_label_item(kode_raw, nama_raw)
                         }
 
-    # 4. Ekstraksi PIBC per Baris MB
     for idx, row in df_mb.iterrows():
         gudang = str(row.get('Gudang', ''))
         ket1_raw = str(row.get('Keterangan', ''))
@@ -596,14 +613,12 @@ def jalankan_proses_crosscheck(df_mb, df_pibc, df_pg, df_mesin=None, duplikat_mb
             df_mb.at[idx, 'Ext_PIBC'] = ", ".join(pibc_list).upper()
             df_mb.at[idx, 'Ext_PIBC_List'] = pibc_list
 
-    # Grouping per (Gudang_Norm, Kode) agar kode sama lintas gudang tidak bercampur
     if 'Kode' in df_mb.columns:
         df_mb['_g_norm_grp'] = df_mb['Gudang'].fillna('').astype(str).apply(normalisasi_gudang)
         grup_kode = df_mb.groupby(['_g_norm_grp', 'Kode'], sort=False)
     else:
         grup_kode = [(('', None), df_mb)]
 
-    # 5. Pre-Scan Celup Gabung & PIBC Ganda Tanpa Keyword Gabung
     pibc_to_mb = {}
     all_pibc_to_mb = {}
     gabungan_qty_item = {}
@@ -649,7 +664,6 @@ def jalankan_proses_crosscheck(df_mb, df_pibc, df_pg, df_mesin=None, duplikat_mb
 
     pibc_celup_gabung = {pibc for pibc, mbs in pibc_to_mb.items() if len(set(mbs)) > 1}
 
-    # 6. Loop Utama per Transaksi MB
     for (_, k_val), df_sub in grup_kode:
         grup_punya_pibc = False
         pibc_list_grup = []
@@ -716,7 +730,6 @@ def jalankan_proses_crosscheck(df_mb, df_pibc, df_pg, df_mesin=None, duplikat_mb
             semua_mb_terkait = pibc_to_mb.get(kp_grup_utama, [])
             pasangan_str = ", ".join([str(m) for m in set(semua_mb_terkait) if m != k_val])
 
-        # Skenario A: Indikasi Duplikat MB Identik (Beda Kode)
         k_val_str = str(k_val).strip() if k_val is not None else ""
         pasangan_dup_mb = duplikat_mb_map.get((gudang_group_norm, k_val_str), "")
         indikasi_dup_mb = f"Indikasi Duplikat MB Identik dgn: {pasangan_dup_mb}" if pasangan_dup_mb else ""
@@ -730,7 +743,6 @@ def jalankan_proses_crosscheck(df_mb, df_pibc, df_pg, df_mesin=None, duplikat_mb
 
         info_cg_base = f"Celup Gabung dgn: {pasangan_str}" if is_celup_gabung else peringatan_ganda
 
-        # Identifikasi Mesin & Kategori (BESAR / KECIL / TIDAK TERDAFTAR)
         info_mesin_str = ""
         is_mesin_kecil = False
         if is_gudang_audit and len(pibc_list_grup) > 0:
@@ -914,7 +926,6 @@ def jalankan_proses_crosscheck(df_mb, df_pibc, df_pg, df_mesin=None, duplikat_mb
                         k_kode = sanitize_key(kode_item)
                         k_nama = sanitize_key(nama_item)
                         
-                        # Aturan BIOWHITE / SYNERWHITE: pakai Target jika Qty BB Standar < 100 GR, selain itu tetap Actual
                         use_target_memphis = is_target_keyword(nama_item) and (qty_bb_cek < 100.0)
                         lookup_memphis = pibc_lookup_tgt if use_target_memphis else pibc_lookup_act
                         
@@ -1018,7 +1029,6 @@ def jalankan_proses_crosscheck(df_mb, df_pibc, df_pg, df_mesin=None, duplikat_mb
 
             is_first_row = False
 
-        # 7. Finalisasi Baris Pertama Grup
         idx_first = df_sub.index[0]
         if indikasi_dup_mb:
             existing_info = str(df_mb.loc[idx_first, 'Info dan Indikasi']).strip()
@@ -1117,182 +1127,209 @@ def jalankan_proses_crosscheck(df_mb, df_pibc, df_pg, df_mesin=None, duplikat_mb
 
     return df_mb
 
-def format_excel_sheet(ws, df, nama_kolom_kode='Kode', filter_end_row=None):
-    header_fill = PatternFill(start_color='FFD51C39', end_color='FFD51C39', fill_type='solid')
-    header_font = Font(color='FFFFFFFF', bold=True)
-    
-    wrap_cols = [
-        'Keterangan', 'Keterangan Lain', 'Keterangan_PG', 'PIBC_PG',
-        'Info dan Indikasi', 'Info Mesin',
-        'Cek Item (MB vs Memphis)', 'Cek Item (MB vs PG)', 'Cek Item (PG vs Memphis)',
-        'Status PIBC', 'Kode Transaksi PG', 'Rincian Benang', 'Cek Variant', 'Ext_PIBC',
-        'Kode PIBC Terdeteksi', 'Catatan Auditor', 'Detail Kesalahan & Seharusnya',
-        'Item Bermasalah', 'Keterangan Asli', 'Status di PG', 'Status Temuan PG',
-        'Jenis Duplikat', 'Tindakan Sistem', 'File Dihapus', 'File Dipakai'
-    ]
-    
-    def is_int_col(c_name):
-        c = str(c_name).lower()
-        return any(k in c for k in [
-            'masa pg', 'masa pibc', 'total transaksi', 'transaksi clean', 'transaksi bermasalah',
-            'kasus ', 'pending > 7 hari', 'total baris'
-        ])
 
-    def is_pct_col(c_name):
-        return '%' in str(c_name) or 'persentase' in str(c_name).lower()
+# ==============================================================================
+# PENULISAN EXCEL MODE STREAMING (HEMAT RAM & CEPAT, TAMPILAN 100% SAMA)
+# ==============================================================================
+def _deteksi_tipe_kolom(col_name):
+    c = str(col_name).lower()
+    if any(k in c for k in [
+        'masa pg', 'masa pibc', 'total transaksi', 'transaksi clean', 'transaksi bermasalah',
+        'kasus ', 'pending > 7 hari', 'total baris'
+    ]):
+        return 'int'
+    if '%' in c or 'persentase' in c:
+        return 'pct'
+    if any(k in c for k in ['unit', 'satuan', 'crosscheck', 'status', 'keterangan', 'info', 'transaksi']):
+        return 'text'
+    if any(k in c for k in ['qty', 'harga', 'total', 'target', 'selisih', 'actual', 'jumlah', 'amount']):
+        return 'num'
+    return 'text'
 
-    def is_numeric_col(c_name):
-        c = str(c_name).lower()
-        if is_int_col(c_name) or is_pct_col(c_name):
-            return False
-        kw = ['qty', 'harga', 'total', 'target', 'selisih', 'actual', 'jumlah', 'amount']
-        if 'unit' in c or 'satuan' in c or 'crosscheck' in c or 'status' in c or 'keterangan' in c or 'info' in c or 'transaksi' in c:
-            return False
-        return any(k in c for k in kw)
+def _bersihkan_nilai_excel(val):
+    if val is None:
+        return None
+    if isinstance(val, float):
+        if math.isnan(val) or math.isinf(val):
+            return None
+        return val
+    if isinstance(val, pd.Timestamp):
+        if pd.isna(val):
+            return None
+        if val.tzinfo is not None:
+            return val.tz_localize(None).to_pydatetime()
+        return val.to_pydatetime()
+    if isinstance(val, str):
+        s = val.strip()
+        if s == '' or s.lower() in ('nan', 'none', 'nat', '<na>'):
+            return None
+        return val
+    try:
+        if pd.isna(val):
+            return None
+    except Exception:
+        pass
+    if hasattr(val, 'item'):
+        try:
+            return val.item()
+        except Exception:
+            pass
+    return val
 
-    for col_idx, col_name in enumerate(df.columns, start=1):
-        cell = ws.cell(row=1, column=col_idx)
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.border = HEADER_BORDER
-        cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
-
-    warna_hex = ['FFBDB2FF', 'FFFFCEE3', 'FFFDFFD2', 'FFCAEDFF']
-    color_fills = [PatternFill(start_color=c, end_color=c, fill_type='solid') for c in warna_hex]
-    
-    wrap_alignment = Alignment(wrap_text=True, vertical='top')
-    std_alignment = Alignment(vertical='top')
-    
-    idx_kode = None
-    if nama_kolom_kode and nama_kolom_kode in df.columns:
-        idx_kode = list(df.columns).index(nama_kolom_kode) + 1
-        
-    current_kode = None
-    color_index = -1
-    
-    for r_idx, row in enumerate(ws.iter_rows(min_row=2, max_row=ws.max_row, max_col=ws.max_column), start=2):
-        if idx_kode is not None:
-            cell_kode_val = ws.cell(row=r_idx, column=idx_kode).value
-            if cell_kode_val != current_kode:
-                current_kode = cell_kode_val
-                color_index = (color_index + 1) % len(color_fills)
-            fill_to_apply = color_fills[color_index]
-        else:
-            fill_to_apply = None
-
-        for c_idx, cell in enumerate(row, start=1):
-            if fill_to_apply is not None:
-                cell.fill = fill_to_apply
-            cell.border = CELL_BORDER
-            col_name = df.columns[c_idx - 1]
-            
-            if col_name in wrap_cols:
-                cell.alignment = wrap_alignment
-            else:
-                cell.alignment = std_alignment
-                
-            if cell.value is not None and str(cell.value).strip() != '':
-                if str(cell.value).strip().lower() in ['nan', 'none', 'nat', '<na>']:
-                    cell.value = None
-                elif is_int_col(col_name):
-                    try:
-                        cell.value = int(round(float(cell.value)))
-                        cell.number_format = '#,##0'
-                    except:
-                        pass
-                elif is_pct_col(col_name):
-                    try:
-                        cell.value = float(cell.value)
-                        cell.number_format = '0.00"%"'
-                    except:
-                        pass
-                elif is_numeric_col(col_name):
-                    try:
-                        if isinstance(cell.value, str):
-                            val_str = str(cell.value).strip().replace('.', '').replace(',', '.')
-                            val_float = float(val_str)
-                        else:
-                            val_float = float(cell.value)
-                        cell.value = val_float
-                        cell.number_format = '#,##0.00'
-                    except:
-                        pass
-
-    for col_idx, col_name in enumerate(df.columns, start=1):
-        col_letter = ws.cell(row=1, column=col_idx).column_letter
+def _hitung_lebar_kolom_cepat(df, mode_master=False):
+    widths = []
+    sampel = df.head(2000) if len(df) > 2000 else df
+    for col_name in df.columns:
         max_len = len(str(col_name)) + 4
-        for r_idx in range(2, ws.max_row + 1):
-            val = ws.cell(row=r_idx, column=col_idx).value
-            if val is None:
-                continue
-            if isinstance(val, int):
-                val_str = f"{val:,}"
-            elif isinstance(val, float):
-                val_str = f"{val:,.2f}"
+        if not sampel.empty:
+            seri_str = sampel[col_name].dropna().astype(str)
+            if not seri_str.empty:
+                if col_name in WRAP_COLS:
+                    max_data = int(seri_str.apply(lambda s: max((len(x) for x in s.split('\n')), default=0)).max())
+                else:
+                    max_data = int(seri_str.str.len().max())
+                if max_data > max_len:
+                    max_len = max_data
+        if mode_master:
+            widths.append(min(max(max_len + 3, 12), 48))
+        elif col_name in WRAP_COLS:
+            widths.append(min(max(max_len + 3, 14), 55))
+        else:
+            widths.append(min(max(max_len + 4, 12), 45))
+    return widths
+
+def tulis_sheet_streaming(wb, nama_sheet, df, nama_kolom_kode='Kode', filter_end_row=None, mode_master=False, extra_table=None):
+    ws = wb.create_sheet(title=nama_sheet)
+    cols = list(df.columns)
+    n_cols = len(cols)
+    n_rows = len(df)
+
+    # Set lebar kolom, freeze header, dan autofilter SEBELUM append baris (aturan write_only openpyxl)
+    lebar_list = _hitung_lebar_kolom_cepat(df, mode_master=mode_master)
+    for col_idx, w in enumerate(lebar_list, start=1):
+        ws.column_dimensions[get_column_letter(col_idx)].width = w
+
+    ws.freeze_panes = 'A2'
+    if n_cols >= 1:
+        end_r = filter_end_row if filter_end_row else (n_rows + 1)
+        ws.auto_filter.ref = f"A1:{get_column_letter(n_cols)}{end_r}"
+
+    # 1. Tulis Header
+    header_cells = []
+    for col_name in cols:
+        c = WriteOnlyCell(ws, value=str(col_name))
+        c.fill = HEADER_FILL
+        c.font = HEADER_FONT
+        c.border = HEADER_BORDER
+        c.alignment = HEADER_ALIGN
+        header_cells.append(c)
+    ws.append(header_cells)
+
+    if n_rows > 0:
+        col_types = ['text' if mode_master else _deteksi_tipe_kolom(cn) for cn in cols]
+        col_aligns = [None if mode_master else (WRAP_ALIGN if cn in WRAP_COLS else STD_ALIGN) for cn in cols]
+        idx_kode = cols.index(nama_kolom_kode) if (not mode_master and nama_kolom_kode and nama_kolom_kode in cols) else None
+
+        current_kode = object()
+        color_index = -1
+
+        # 2. Stream Baris Data (hanya 1 baris di RAM pada satu waktu)
+        for row_vals in df.itertuples(index=False, name=None):
+            if idx_kode is not None:
+                kode_val = row_vals[idx_kode]
+                if kode_val != current_kode:
+                    current_kode = kode_val
+                    color_index = (color_index + 1) % len(COLOR_FILLS)
+                fill_aktif = COLOR_FILLS[color_index]
             else:
-                val_str = str(val)
-            line_max = max((len(line) for line in val_str.split('\n')), default=0)
-            if line_max > max_len:
-                max_len = line_max
-        if col_name in wrap_cols:
-            final_width = min(max(max_len + 3, 14), 55)
-        else:
-            final_width = min(max(max_len + 4, 12), 45)
-        ws.column_dimensions[col_letter].width = final_width
+                fill_aktif = None
 
-    ws.freeze_panes = 'A2'
-    if ws.max_row >= 1 and ws.max_column >= 1:
-        if filter_end_row:
-            last_col_letter = ws.cell(row=1, column=ws.max_column).column_letter
-            ws.auto_filter.ref = f"A1:{last_col_letter}{filter_end_row}"
-        else:
-            ws.auto_filter.ref = ws.dimensions
+            row_cells = []
+            for c_i, raw_v in enumerate(row_vals):
+                val = _bersihkan_nilai_excel(raw_v)
+                tipe = col_types[c_i]
+                num_fmt = None
 
-def format_excel_sheet_cepat(ws, df):
-    """Formatting cepat berbasis Pandas dengan garis border tabel tegas untuk sheet Master."""
-    header_fill = PatternFill(start_color='FFD51C39', end_color='FFD51C39', fill_type='solid')
-    header_font = Font(color='FFFFFFFF', bold=True)
-    
-    for col_idx, col_name in enumerate(df.columns, start=1):
-        cell = ws.cell(row=1, column=col_idx)
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.border = HEADER_BORDER
-        cell.alignment = Alignment(horizontal='center', vertical='center')
-        
-        col_letter = cell.column_letter
-        if not df.empty:
-            seri_len = df[col_name].dropna().astype(str).str.len()
-            max_data_len = int(seri_len.max()) if not seri_len.empty else 0
-        else:
-            max_data_len = 0
-        final_width = min(max(max(len(str(col_name)) + 4, max_data_len + 3), 12), 48)
-        ws.column_dimensions[col_letter].width = final_width
+                if val is not None and not mode_master:
+                    if tipe == 'int':
+                        try:
+                            val = int(round(float(val)))
+                            num_fmt = '#,##0'
+                        except Exception:
+                            pass
+                    elif tipe == 'pct':
+                        try:
+                            val = float(val)
+                            num_fmt = '0.00"%"'
+                        except Exception:
+                            pass
+                    elif tipe == 'num':
+                        try:
+                            if isinstance(val, str):
+                                val = float(val.strip().replace('.', '').replace(',', '.'))
+                            else:
+                                val = float(val)
+                            num_fmt = '#,##0.00'
+                        except Exception:
+                            pass
 
-    for row in ws.iter_rows(min_row=2, max_row=ws.max_row, max_col=ws.max_column):
-        for cell in row:
-            cell.border = CELL_BORDER
+                cell = WriteOnlyCell(ws, value=val)
+                cell.border = CELL_BORDER
+                if fill_aktif is not None:
+                    cell.fill = fill_aktif
+                if col_aligns[c_i] is not None:
+                    cell.alignment = col_aligns[c_i]
+                if num_fmt is not None:
+                    cell.number_format = num_fmt
+                row_cells.append(cell)
 
-    ws.freeze_panes = 'A2'
-    if ws.max_row >= 1 and ws.max_column >= 1:
-        ws.auto_filter.ref = ws.dimensions
+            ws.append(row_cells)
 
-def _tulis_sheet_master_clean(writer, df_pibc, df_pg):
+    # 3. Tabel Tambahan di Bawah (untuk Ringkasan Aging pada sheet Ringkasan KPI)
+    if extra_table:
+        ws.append([])
+        ws.append([])
+        sub_headers, sub_rows = extra_table
+        h_cells = []
+        for h_txt in sub_headers:
+            c = WriteOnlyCell(ws, value=h_txt)
+            c.fill = HEADER_FILL
+            c.font = HEADER_FONT
+            c.border = HEADER_BORDER
+            c.alignment = HEADER_ALIGN
+            h_cells.append(c)
+        ws.append(h_cells)
+
+        for label_s, v_tot, v_over7 in sub_rows:
+            c1 = WriteOnlyCell(ws, value=label_s)
+            c1.border = CELL_BORDER
+            c2 = WriteOnlyCell(ws, value=int(v_tot))
+            c2.border = CELL_BORDER
+            c2.number_format = '#,##0'
+            c3 = WriteOnlyCell(ws, value=int(v_over7))
+            c3.border = CELL_BORDER
+            c3.number_format = '#,##0'
+            ws.append([c1, c2, c3])
+
+def _tulis_sheet_master_clean(wb, df_pibc, df_pg):
     if df_pibc is not None and not df_pibc.empty:
-        df_pibc.to_excel(writer, index=False, sheet_name='Master Memphis (Clean)')
-        format_excel_sheet_cepat(writer.sheets['Master Memphis (Clean)'], df_pibc)
+        tulis_sheet_streaming(wb, 'Master Memphis (Clean)', df_pibc, None, mode_master=True)
     else:
-        df_info = pd.DataFrame({'Info': ['Master Memphis kosong / belum diupload']})
-        df_info.to_excel(writer, index=False, sheet_name='Master Memphis (Clean)')
-        format_excel_sheet_cepat(writer.sheets['Master Memphis (Clean)'], df_info)
+        tulis_sheet_streaming(wb, 'Master Memphis (Clean)', pd.DataFrame({'Info': ['Master Memphis kosong / belum diupload']}), None, mode_master=True)
 
     if df_pg is not None and not df_pg.empty:
-        df_pg.to_excel(writer, index=False, sheet_name='Master PG (Clean)')
-        format_excel_sheet_cepat(writer.sheets['Master PG (Clean)'], df_pg)
+        tulis_sheet_streaming(wb, 'Master PG (Clean)', df_pg, None, mode_master=True)
     else:
-        df_info = pd.DataFrame({'Info': ['Master PG kosong / belum diupload']})
-        df_info.to_excel(writer, index=False, sheet_name='Master PG (Clean)')
-        format_excel_sheet_cepat(writer.sheets['Master PG (Clean)'], df_info)
+        tulis_sheet_streaming(wb, 'Master PG (Clean)', pd.DataFrame({'Info': ['Master PG kosong / belum diupload']}), None, mode_master=True)
+
+def _simpan_workbook_bytes(wb):
+    output = io.BytesIO()
+    wb.save(output)
+    data = output.getvalue()
+    output.close()
+    del wb
+    gc.collect()
+    return data
 
 def _dapatkan_df_belum_diproses_pibc(df_hasil_mb, df_pibc):
     if df_pibc is None or df_pibc.empty:
@@ -1340,595 +1377,496 @@ def _dapatkan_df_belum_diproses_pg(df_hasil_mb, df_pg):
     return hitung_masa_dan_rentang(df_belum, col_tgl, 'Masa PG')
 
 def buat_excel_hasil_keseluruhan(df_hasil, df_pibc=None, df_pg=None):
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine='openpyxl') as writer:
-        df_hasil.to_excel(writer, index=False, sheet_name='Hasil Crosscheck')
-        format_excel_sheet(writer.sheets['Hasil Crosscheck'], df_hasil, 'Kode')
-        _tulis_sheet_master_clean(writer, df_pibc, df_pg)
-    return output.getvalue()
+    wb = Workbook(write_only=True)
+    tulis_sheet_streaming(wb, 'Hasil Crosscheck', df_hasil, 'Kode')
+    _tulis_sheet_master_clean(wb, df_pibc, df_pg)
+    return _simpan_workbook_bytes(wb)
 
 def buat_excel_rekap_audit(df_hasil, df_pibc=None, df_pg=None, df_log_duplikat=None):
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine='openpyxl') as writer:
-        
-        df_belum_pibc = _dapatkan_df_belum_diproses_pibc(df_hasil, df_pibc)
-        df_belum_pg = _dapatkan_df_belum_diproses_pg(df_hasil, df_pg)
+    df_belum_pibc = _dapatkan_df_belum_diproses_pibc(df_hasil, df_pibc)
+    df_belum_pg = _dapatkan_df_belum_diproses_pg(df_hasil, df_pg)
 
-        pg_over7_per_gudang = {}
-        if not df_belum_pg.empty and 'Masa PG' in df_belum_pg.columns:
-            df_pg7 = df_belum_pg[df_belum_pg['Masa PG'].fillna(-1) > 7]
-            for g_raw in df_pg7['Gudang_PG']:
-                gn = normalisasi_gudang(g_raw)
-                pg_over7_per_gudang[gn] = pg_over7_per_gudang.get(gn, 0) + 1
+    pg_over7_per_gudang = {}
+    if not df_belum_pg.empty and 'Masa PG' in df_belum_pg.columns:
+        df_pg7 = df_belum_pg[df_belum_pg['Masa PG'].fillna(-1) > 7]
+        for g_raw in df_pg7['Gudang_PG']:
+            gn = normalisasi_gudang(g_raw)
+            pg_over7_per_gudang[gn] = pg_over7_per_gudang.get(gn, 0) + 1
 
-        data_ringkas = []
-        kpi_stats = {}
-        kode_kelengkapan_err = set()
-        kode_qty_err = set()
-        kode_var_err = set()
-        kode_ms_set = set()
+    data_ringkas = []
+    kpi_stats = {}
+    kode_kelengkapan_err = set()
+    kode_qty_err = set()
+    kode_var_err = set()
+    kode_ms_set = set()
 
-        if 'Kode' in df_hasil.columns:
-            df_h_grp = df_hasil.copy()
-            df_h_grp['_g_norm_kpi'] = df_h_grp['Gudang'].fillna('').astype(str).apply(normalisasi_gudang)
-            grup_hasil = df_h_grp.groupby(['_g_norm_kpi', 'Kode'], sort=False)
-        else:
-            grup_hasil = [(('', None), df_hasil)]
+    if 'Kode' in df_hasil.columns:
+        df_h_grp = df_hasil.copy()
+        df_h_grp['_g_norm_kpi'] = df_h_grp['Gudang'].fillna('').astype(str).apply(normalisasi_gudang)
+        grup_hasil = df_h_grp.groupby(['_g_norm_kpi', 'Kode'], sort=False)
+    else:
+        grup_hasil = [(('', None), df_hasil)]
 
-        for (_, k_val), df_sub in grup_hasil:
-            first_row = df_sub.iloc[0]
-            gudang_norm = normalisasi_gudang(first_row.get('Gudang', ''))
-            if gudang_norm not in kpi_stats:
-                kpi_stats[gudang_norm] = {
-                    'total': 0, 'clean': 0, 'bermasalah': 0,
-                    'err_qty': 0, 'err_var': 0, 'err_kelengkapan': 0,
-                    'pibc_kosong': 0, 'pibc_miss_pg': 0, 'mesin_tdk_terdaftar': 0,
-                    'indikasi_dup_mb': 0
-                }
-            kpi_stats[gudang_norm]['total'] += 1
+    for (_, k_val), df_sub in grup_hasil:
+        first_row = df_sub.iloc[0]
+        gudang_norm = normalisasi_gudang(first_row.get('Gudang', ''))
+        if gudang_norm not in kpi_stats:
+            kpi_stats[gudang_norm] = {
+                'total': 0, 'clean': 0, 'bermasalah': 0,
+                'err_qty': 0, 'err_var': 0, 'err_kelengkapan': 0,
+                'pibc_kosong': 0, 'pibc_miss_pg': 0, 'mesin_tdk_terdaftar': 0,
+                'indikasi_dup_mb': 0
+            }
+        kpi_stats[gudang_norm]['total'] += 1
 
-            c_mm = str(first_row.get('Cek Item (MB vs Memphis)', '')).strip()
-            c_mp = str(first_row.get('Cek Item (MB vs PG)', '')).strip()
-            c_pm = str(first_row.get('Cek Item (PG vs Memphis)', '')).strip()
-            info_m = str(first_row.get('Info Mesin', '')).strip()
-            info_first = str(first_row.get('Info dan Indikasi', '')).strip()
+        c_mm = str(first_row.get('Cek Item (MB vs Memphis)', '')).strip()
+        c_mp = str(first_row.get('Cek Item (MB vs PG)', '')).strip()
+        c_pm = str(first_row.get('Cek Item (PG vs Memphis)', '')).strip()
+        info_m = str(first_row.get('Info Mesin', '')).strip()
+        info_first = str(first_row.get('Info dan Indikasi', '')).strip()
 
-            ada_indikasi_dup_mb = 'INDIKASI DUPLIKAT MB IDENTIK' in info_first.upper()
-            pibc_kosong_di_mb = (c_mm == 'KODE PIBC TIDAK ADA')
-            pibc_miss_memphis = (c_mm == 'KODE PIBC TIDAK ADA DI MEMPHIS')
-            pibc_miss_pg = (c_mp == 'KODE PIBC TIDAK ADA DI PG')
-            pibc_miss_both = pibc_miss_memphis and pibc_miss_pg
+        ada_indikasi_dup_mb = 'INDIKASI DUPLIKAT MB IDENTIK' in info_first.upper()
+        pibc_kosong_di_mb = (c_mm == 'KODE PIBC TIDAK ADA')
+        pibc_miss_memphis = (c_mm == 'KODE PIBC TIDAK ADA DI MEMPHIS')
+        pibc_miss_pg = (c_mp == 'KODE PIBC TIDAK ADA DI PG')
+        pibc_miss_both = pibc_miss_memphis and pibc_miss_pg
 
-            ada_err_kelengkapan = is_cek_item_bermasalah(c_mm) or is_cek_item_bermasalah(c_mp) or is_cek_item_bermasalah(c_pm)
+        ada_err_kelengkapan = is_cek_item_bermasalah(c_mm) or is_cek_item_bermasalah(c_mp) or is_cek_item_bermasalah(c_pm)
 
-            if pibc_kosong_di_mb:
-                kpi_stats[gudang_norm]['pibc_kosong'] += 1
-            if pibc_miss_both or pibc_miss_pg:
-                kpi_stats[gudang_norm]['pibc_miss_pg'] += 1
-            if 'TIDAK TERDAFTAR' in info_m.upper():
-                kpi_stats[gudang_norm]['mesin_tdk_terdaftar'] += 1
-            if ada_indikasi_dup_mb:
-                kpi_stats[gudang_norm]['indikasi_dup_mb'] += 1
+        if pibc_kosong_di_mb:
+            kpi_stats[gudang_norm]['pibc_kosong'] += 1
+        if pibc_miss_both or pibc_miss_pg:
+            kpi_stats[gudang_norm]['pibc_miss_pg'] += 1
+        if 'TIDAK TERDAFTAR' in info_m.upper():
+            kpi_stats[gudang_norm]['mesin_tdk_terdaftar'] += 1
+        if ada_indikasi_dup_mb:
+            kpi_stats[gudang_norm]['indikasi_dup_mb'] += 1
 
-            ada_err_qty_grup = False
-            ada_err_var_grup = False
-            ada_item_nf_spesifik = False
-            baris_ringkas_grup = []
+        ada_err_qty_grup = False
+        ada_err_var_grup = False
+        ada_item_nf_spesifik = False
+        baris_ringkas_grup = []
 
-            for _, row in df_sub.iterrows():
-                cq = str(row.get('Crosscheck Qty', '')).upper()
-                cv = str(row.get('Cek Variant', '')).upper()
+        for _, row in df_sub.iterrows():
+            cq = str(row.get('Crosscheck Qty', '')).upper()
+            cv = str(row.get('Cek Variant', '')).upper()
 
-                if cq == 'MEMANG SELISIH':
-                    kode_ms_set.add(k_val)
+            if cq == 'MEMANG SELISIH':
+                kode_ms_set.add(k_val)
 
-                is_qty_err = ('INCORRECT' in cq or 'SELISIH' in cq) and cq != 'MEMANG SELISIH'
-                is_var_err = cv != '' and cv != 'CLEAN'
-                is_item_nf_row = ('ITEM TIDAK DI TEMUKAN' in cq) and (not pibc_miss_both) and (not pibc_miss_pg)
+            is_qty_err = ('INCORRECT' in cq or 'SELISIH' in cq) and cq != 'MEMANG SELISIH'
+            is_var_err = cv != '' and cv != 'CLEAN'
+            is_item_nf_row = ('ITEM TIDAK DI TEMUKAN' in cq) and (not pibc_miss_both) and (not pibc_miss_pg)
 
-                if is_qty_err: ada_err_qty_grup = True
-                if is_var_err: ada_err_var_grup = True
-                if is_item_nf_row: ada_item_nf_spesifik = True
+            if is_qty_err: ada_err_qty_grup = True
+            if is_var_err: ada_err_var_grup = True
+            if is_item_nf_row: ada_item_nf_spesifik = True
 
-                if is_qty_err or is_var_err or is_item_nf_row:
-                    item_bermasalah = f"{row.get('Kode Item', '')} - {row.get('Nama Item', '')}"
-                    if is_qty_err and is_var_err:
-                        jenis = "Dobel Error (Varian & Qty)"
-                        detail = f"Varian: {cv}. Qty: {cq}"
-                    elif is_item_nf_row and is_var_err:
-                        jenis = "Dobel Error (Varian & Item Tidak Ditemukan)"
-                        detail = f"Varian: {cv}. Item: {cq}"
-                    elif is_qty_err:
-                        jenis = "Selisih Kuantitas"
-                        detail = cq
-                    elif is_item_nf_row:
-                        jenis = "Item Tidak Ditemukan"
-                        detail = cq
-                    else:
-                        jenis = "Pelanggaran SOP Varian"
-                        detail = cv
+            if is_qty_err or is_var_err or is_item_nf_row:
+                item_bermasalah = f"{row.get('Kode Item', '')} - {row.get('Nama Item', '')}"
+                if is_qty_err and is_var_err:
+                    jenis = "Dobel Error (Varian & Qty)"
+                    detail = f"Varian: {cv}. Qty: {cq}"
+                elif is_item_nf_row and is_var_err:
+                    jenis = "Dobel Error (Varian & Item Tidak Ditemukan)"
+                    detail = f"Varian: {cv}. Item: {cq}"
+                elif is_qty_err:
+                    jenis = "Selisih Kuantitas"
+                    detail = cq
+                elif is_item_nf_row:
+                    jenis = "Item Tidak Ditemukan"
+                    detail = cq
+                else:
+                    jenis = "Pelanggaran SOP Varian"
+                    detail = cv
+                
+                info_ind = str(row.get('Info dan Indikasi', '')).strip()
+                if info_ind:
+                    detail = f"{detail} | [INFO: {info_ind}]" if detail else f"[INFO: {info_ind}]"
                     
-                    info_ind = str(row.get('Info dan Indikasi', '')).strip()
-                    if info_ind:
-                        detail = f"{detail} | [INFO: {info_ind}]" if detail else f"[INFO: {info_ind}]"
-                        
-                    baris_ringkas_grup.append({
-                        'Gudang': row.get('Gudang', ''),
-                        'Kode': row.get('Kode', ''),
-                        'Tanggal': row.get('Tanggal', ''),
-                        'Info Mesin': row.get('Info Mesin', ''),
-                        'Keterangan': row.get('Keterangan', ''),
-                        'Keterangan Lain': row.get('Keterangan Lain', ''),
-                        'Kode PIBC Terdeteksi': row.get('Ext_PIBC', ''),
-                        'Item Bermasalah': item_bermasalah,
-                        'Qty Target Standar (GR)': row.get('Qty Target Standar (GR)') if pd.notna(row.get('Qty Target Standar (GR)')) else None,
-                        'Qty BB Standar (GR)': row.get('Qty BB Standar (GR)') if pd.notna(row.get('Qty BB Standar (GR)')) else None,
-                        'Qty Memphis': row.get('Qty Memphis') if pd.notna(row.get('Qty Memphis')) else None,
-                        'Qty PG': row.get('Qty PG') if pd.notna(row.get('Qty PG')) else None,
-                        'Selisih Benang (GR)': row.get('Selisih Benang (GR)') if pd.notna(row.get('Selisih Benang (GR)')) else None,
-                        'Selisih Memphis (GR)': row.get('Selisih Memphis (GR)') if pd.notna(row.get('Selisih Memphis (GR)')) else None,
-                        'Selisih PG (GR)': row.get('Selisih PG (GR)') if pd.notna(row.get('Selisih PG (GR)')) else None,
-                        'Selisih PG vs Memphis (GR)': row.get('Selisih PG vs Memphis (GR)') if pd.notna(row.get('Selisih PG vs Memphis (GR)')) else None,
-                        'Jenis Temuan': jenis,
-                        'Detail Kesalahan & Seharusnya': detail,
-                        'Cek Item (MB vs Memphis)': c_mm,
-                        'Cek Item (MB vs PG)': c_mp,
-                        'Cek Item (PG vs Memphis)': c_pm,
-                        'Kode Transaksi PG': row.get('Kode Transaksi PG', ''),
-                        'Catatan Auditor': ''
-                    })
-
-            if ada_item_nf_spesifik:
-                ada_err_kelengkapan = True
-
-            if ada_err_kelengkapan:
-                kode_kelengkapan_err.add(k_val)
-                kpi_stats[gudang_norm]['err_kelengkapan'] += 1
-            if ada_err_qty_grup:
-                kode_qty_err.add(k_val)
-                kpi_stats[gudang_norm]['err_qty'] += 1
-            if ada_err_var_grup:
-                kode_var_err.add(k_val)
-                kpi_stats[gudang_norm]['err_var'] += 1
-
-            if ada_err_qty_grup or ada_err_var_grup or ada_err_kelengkapan or pibc_miss_both or pibc_miss_pg or ada_indikasi_dup_mb:
-                kpi_stats[gudang_norm]['bermasalah'] += 1
-            else:
-                kpi_stats[gudang_norm]['clean'] += 1
-
-            if baris_ringkas_grup:
-                data_ringkas.extend(baris_ringkas_grup)
-
-            sudah_masuk_ringkas = bool(baris_ringkas_grup)
-
-            if pibc_miss_both:
-                sudah_masuk_ringkas = True
-                det_txt = 'Kode PIBC tidak ditemukan di Master Memphis maupun Master PG'
-                if info_first: det_txt += f" | [INFO: {info_first}]"
-                data_ringkas.append({
-                    'Gudang': first_row.get('Gudang', ''),
-                    'Kode': first_row.get('Kode', ''),
-                    'Tanggal': first_row.get('Tanggal', ''),
-                    'Info Mesin': info_m,
-                    'Keterangan': first_row.get('Keterangan', ''),
-                    'Keterangan Lain': first_row.get('Keterangan Lain', ''),
-                    'Kode PIBC Terdeteksi': first_row.get('Ext_PIBC', ''),
-                    'Item Bermasalah': '(Kode PIBC Tidak Ada di Master Memphis & PG)',
-                    'Qty Target Standar (GR)': None,
-                    'Qty BB Standar (GR)': None,
-                    'Qty Memphis': None,
-                    'Qty PG': None,
-                    'Selisih Benang (GR)': None,
-                    'Selisih Memphis (GR)': None,
-                    'Selisih PG (GR)': None,
-                    'Selisih PG vs Memphis (GR)': None,
-                    'Jenis Temuan': 'PIBC Tidak Ada di Memphis & PG',
-                    'Detail Kesalahan & Seharusnya': det_txt,
+                baris_ringkas_grup.append({
+                    'Gudang': row.get('Gudang', ''),
+                    'Kode': row.get('Kode', ''),
+                    'Tanggal': row.get('Tanggal', ''),
+                    'Info Mesin': row.get('Info Mesin', ''),
+                    'Keterangan': row.get('Keterangan', ''),
+                    'Keterangan Lain': row.get('Keterangan Lain', ''),
+                    'Kode PIBC Terdeteksi': row.get('Ext_PIBC', ''),
+                    'Item Bermasalah': item_bermasalah,
+                    'Qty Target Standar (GR)': row.get('Qty Target Standar (GR)') if pd.notna(row.get('Qty Target Standar (GR)')) else None,
+                    'Qty BB Standar (GR)': row.get('Qty BB Standar (GR)') if pd.notna(row.get('Qty BB Standar (GR)')) else None,
+                    'Qty Memphis': row.get('Qty Memphis') if pd.notna(row.get('Qty Memphis')) else None,
+                    'Qty PG': row.get('Qty PG') if pd.notna(row.get('Qty PG')) else None,
+                    'Selisih Benang (GR)': row.get('Selisih Benang (GR)') if pd.notna(row.get('Selisih Benang (GR)')) else None,
+                    'Selisih Memphis (GR)': row.get('Selisih Memphis (GR)') if pd.notna(row.get('Selisih Memphis (GR)')) else None,
+                    'Selisih PG (GR)': row.get('Selisih PG (GR)') if pd.notna(row.get('Selisih PG (GR)')) else None,
+                    'Selisih PG vs Memphis (GR)': row.get('Selisih PG vs Memphis (GR)') if pd.notna(row.get('Selisih PG vs Memphis (GR)')) else None,
+                    'Jenis Temuan': jenis,
+                    'Detail Kesalahan & Seharusnya': detail,
                     'Cek Item (MB vs Memphis)': c_mm,
                     'Cek Item (MB vs PG)': c_mp,
                     'Cek Item (PG vs Memphis)': c_pm,
-                    'Kode Transaksi PG': '',
-                    'Catatan Auditor': ''
-                })
-            elif pibc_miss_pg:
-                sudah_masuk_ringkas = True
-                det_txt = 'Kode PIBC tidak ditemukan di Master PG pada gudang terkait'
-                if info_first: det_txt += f" | [INFO: {info_first}]"
-                data_ringkas.append({
-                    'Gudang': first_row.get('Gudang', ''),
-                    'Kode': first_row.get('Kode', ''),
-                    'Tanggal': first_row.get('Tanggal', ''),
-                    'Info Mesin': info_m,
-                    'Keterangan': first_row.get('Keterangan', ''),
-                    'Keterangan Lain': first_row.get('Keterangan Lain', ''),
-                    'Kode PIBC Terdeteksi': first_row.get('Ext_PIBC', ''),
-                    'Item Bermasalah': '(Kode PIBC Tidak Ada di Master PG)',
-                    'Qty Target Standar (GR)': None,
-                    'Qty BB Standar (GR)': None,
-                    'Qty Memphis': None,
-                    'Qty PG': None,
-                    'Selisih Benang (GR)': None,
-                    'Selisih Memphis (GR)': None,
-                    'Selisih PG (GR)': None,
-                    'Selisih PG vs Memphis (GR)': None,
-                    'Jenis Temuan': 'PIBC Tidak Ada di PG',
-                    'Detail Kesalahan & Seharusnya': det_txt,
-                    'Cek Item (MB vs Memphis)': c_mm,
-                    'Cek Item (MB vs PG)': c_mp,
-                    'Cek Item (PG vs Memphis)': c_pm,
-                    'Kode Transaksi PG': '',
-                    'Catatan Auditor': ''
-                })
-            elif (not sudah_masuk_ringkas) and ada_err_kelengkapan:
-                sudah_masuk_ringkas = True
-                sumber_err = []
-                if is_cek_item_bermasalah(c_mm): sumber_err.append("MB vs Memphis")
-                if is_cek_item_bermasalah(c_mp): sumber_err.append("MB vs PG")
-                if is_cek_item_bermasalah(c_pm): sumber_err.append("PG vs Memphis")
-                det_txt = f"Item tidak lengkap/berlebih pada: {', '.join(sumber_err)}"
-                if info_first: det_txt += f" | [INFO: {info_first}]"
-                data_ringkas.append({
-                    'Gudang': first_row.get('Gudang', ''),
-                    'Kode': first_row.get('Kode', ''),
-                    'Tanggal': first_row.get('Tanggal', ''),
-                    'Info Mesin': info_m,
-                    'Keterangan': first_row.get('Keterangan', ''),
-                    'Keterangan Lain': first_row.get('Keterangan Lain', ''),
-                    'Kode PIBC Terdeteksi': first_row.get('Ext_PIBC', ''),
-                    'Item Bermasalah': '(Lihat Rincian di Kolom Cek Item)',
-                    'Qty Target Standar (GR)': None,
-                    'Qty BB Standar (GR)': None,
-                    'Qty Memphis': None,
-                    'Qty PG': None,
-                    'Selisih Benang (GR)': None,
-                    'Selisih Memphis (GR)': None,
-                    'Selisih PG (GR)': None,
-                    'Selisih PG vs Memphis (GR)': None,
-                    'Jenis Temuan': 'Ketidaklengkapan Item',
-                    'Detail Kesalahan & Seharusnya': det_txt,
-                    'Cek Item (MB vs Memphis)': c_mm,
-                    'Cek Item (MB vs PG)': c_mp,
-                    'Cek Item (PG vs Memphis)': c_pm,
-                    'Kode Transaksi PG': '',
-                    'Catatan Auditor': ''
-                })
-            elif (not sudah_masuk_ringkas) and ada_indikasi_dup_mb:
-                data_ringkas.append({
-                    'Gudang': first_row.get('Gudang', ''),
-                    'Kode': first_row.get('Kode', ''),
-                    'Tanggal': first_row.get('Tanggal', ''),
-                    'Info Mesin': info_m,
-                    'Keterangan': first_row.get('Keterangan', ''),
-                    'Keterangan Lain': first_row.get('Keterangan Lain', ''),
-                    'Kode PIBC Terdeteksi': first_row.get('Ext_PIBC', ''),
-                    'Item Bermasalah': '(Seluruh Kelompok Transaksi MB Identik)',
-                    'Qty Target Standar (GR)': None,
-                    'Qty BB Standar (GR)': None,
-                    'Qty Memphis': None,
-                    'Qty PG': None,
-                    'Selisih Benang (GR)': None,
-                    'Selisih Memphis (GR)': None,
-                    'Selisih PG (GR)': None,
-                    'Selisih PG vs Memphis (GR)': None,
-                    'Jenis Temuan': 'Indikasi Duplikat MB Identik',
-                    'Detail Kesalahan & Seharusnya': info_first,
-                    'Cek Item (MB vs Memphis)': c_mm,
-                    'Cek Item (MB vs PG)': c_mp,
-                    'Cek Item (PG vs Memphis)': c_pm,
-                    'Kode Transaksi PG': '',
+                    'Kode Transaksi PG': row.get('Kode Transaksi PG', ''),
                     'Catatan Auditor': ''
                 })
 
-        # --- Sheet 1: Ringkasan KPI ---
-        kpi_rows = []
-        tot_all = {k: 0 for k in [
-            'total', 'clean', 'bermasalah', 'err_qty', 'err_var', 'err_kelengkapan',
-            'pibc_kosong', 'pibc_miss_pg', 'mesin_tdk_terdaftar', 'indikasi_dup_mb', 'pg_over7'
-        ]}
-        for g_name, st_val in kpi_stats.items():
-            pg7 = pg_over7_per_gudang.get(g_name, 0)
-            pct = round((st_val['clean'] / st_val['total'] * 100.0), 2) if st_val['total'] > 0 else 0.0
-            kpi_rows.append({
-                'Gudang': g_name,
-                'Total Transaksi MB': st_val['total'],
-                'Transaksi Clean': st_val['clean'],
-                'Transaksi Bermasalah': st_val['bermasalah'],
-                'Persentase Clean (%)': pct,
-                'Kasus Error Qty': st_val['err_qty'],
-                'Kasus Error Varian': st_val['err_var'],
-                'Kasus Ketidaklengkapan Item': st_val['err_kelengkapan'],
-                'Kasus PIBC Tidak Ada di PG': st_val['pibc_miss_pg'],
-                'Kasus PIBC Tidak Ada di MB': st_val['pibc_kosong'],
-                'Kasus Indikasi Duplikat MB': st_val['indikasi_dup_mb'],
-                'Kasus Mesin Tidak Terdaftar': st_val['mesin_tdk_terdaftar'],
-                'PG Pending > 7 Hari': pg7
+        if ada_item_nf_spesifik:
+            ada_err_kelengkapan = True
+
+        if ada_err_kelengkapan:
+            kode_kelengkapan_err.add(k_val)
+            kpi_stats[gudang_norm]['err_kelengkapan'] += 1
+        if ada_err_qty_grup:
+            kode_qty_err.add(k_val)
+            kpi_stats[gudang_norm]['err_qty'] += 1
+        if ada_err_var_grup:
+            kode_var_err.add(k_val)
+            kpi_stats[gudang_norm]['err_var'] += 1
+
+        if ada_err_qty_grup or ada_err_var_grup or ada_err_kelengkapan or pibc_miss_both or pibc_miss_pg or ada_indikasi_dup_mb:
+            kpi_stats[gudang_norm]['bermasalah'] += 1
+        else:
+            kpi_stats[gudang_norm]['clean'] += 1
+
+        if baris_ringkas_grup:
+            data_ringkas.extend(baris_ringkas_grup)
+
+        sudah_masuk_ringkas = bool(baris_ringkas_grup)
+
+        if pibc_miss_both:
+            sudah_masuk_ringkas = True
+            det_txt = 'Kode PIBC tidak ditemukan di Master Memphis maupun Master PG'
+            if info_first: det_txt += f" | [INFO: {info_first}]"
+            data_ringkas.append({
+                'Gudang': first_row.get('Gudang', ''),
+                'Kode': first_row.get('Kode', ''),
+                'Tanggal': first_row.get('Tanggal', ''),
+                'Info Mesin': info_m,
+                'Keterangan': first_row.get('Keterangan', ''),
+                'Keterangan Lain': first_row.get('Keterangan Lain', ''),
+                'Kode PIBC Terdeteksi': first_row.get('Ext_PIBC', ''),
+                'Item Bermasalah': '(Kode PIBC Tidak Ada di Master Memphis & PG)',
+                'Qty Target Standar (GR)': None, 'Qty BB Standar (GR)': None,
+                'Qty Memphis': None, 'Qty PG': None,
+                'Selisih Benang (GR)': None, 'Selisih Memphis (GR)': None,
+                'Selisih PG (GR)': None, 'Selisih PG vs Memphis (GR)': None,
+                'Jenis Temuan': 'PIBC Tidak Ada di Memphis & PG',
+                'Detail Kesalahan & Seharusnya': det_txt,
+                'Cek Item (MB vs Memphis)': c_mm, 'Cek Item (MB vs PG)': c_mp, 'Cek Item (PG vs Memphis)': c_pm,
+                'Kode Transaksi PG': '', 'Catatan Auditor': ''
             })
-            for key_t in ['total', 'clean', 'bermasalah', 'err_qty', 'err_var', 'err_kelengkapan', 'pibc_kosong', 'pibc_miss_pg', 'mesin_tdk_terdaftar', 'indikasi_dup_mb']:
-                tot_all[key_t] += st_val[key_t]
-            tot_all['pg_over7'] += pg7
+        elif pibc_miss_pg:
+            sudah_masuk_ringkas = True
+            det_txt = 'Kode PIBC tidak ditemukan di Master PG pada gudang terkait'
+            if info_first: det_txt += f" | [INFO: {info_first}]"
+            data_ringkas.append({
+                'Gudang': first_row.get('Gudang', ''),
+                'Kode': first_row.get('Kode', ''),
+                'Tanggal': first_row.get('Tanggal', ''),
+                'Info Mesin': info_m,
+                'Keterangan': first_row.get('Keterangan', ''),
+                'Keterangan Lain': first_row.get('Keterangan Lain', ''),
+                'Kode PIBC Terdeteksi': first_row.get('Ext_PIBC', ''),
+                'Item Bermasalah': '(Kode PIBC Tidak Ada di Master PG)',
+                'Qty Target Standar (GR)': None, 'Qty BB Standar (GR)': None,
+                'Qty Memphis': None, 'Qty PG': None,
+                'Selisih Benang (GR)': None, 'Selisih Memphis (GR)': None,
+                'Selisih PG (GR)': None, 'Selisih PG vs Memphis (GR)': None,
+                'Jenis Temuan': 'PIBC Tidak Ada di PG',
+                'Detail Kesalahan & Seharusnya': det_txt,
+                'Cek Item (MB vs Memphis)': c_mm, 'Cek Item (MB vs PG)': c_mp, 'Cek Item (PG vs Memphis)': c_pm,
+                'Kode Transaksi PG': '', 'Catatan Auditor': ''
+            })
+        elif (not sudah_masuk_ringkas) and ada_err_kelengkapan:
+            sudah_masuk_ringkas = True
+            sumber_err = []
+            if is_cek_item_bermasalah(c_mm): sumber_err.append("MB vs Memphis")
+            if is_cek_item_bermasalah(c_mp): sumber_err.append("MB vs PG")
+            if is_cek_item_bermasalah(c_pm): sumber_err.append("PG vs Memphis")
+            det_txt = f"Item tidak lengkap/berlebih pada: {', '.join(sumber_err)}"
+            if info_first: det_txt += f" | [INFO: {info_first}]"
+            data_ringkas.append({
+                'Gudang': first_row.get('Gudang', ''),
+                'Kode': first_row.get('Kode', ''),
+                'Tanggal': first_row.get('Tanggal', ''),
+                'Info Mesin': info_m,
+                'Keterangan': first_row.get('Keterangan', ''),
+                'Keterangan Lain': first_row.get('Keterangan Lain', ''),
+                'Kode PIBC Terdeteksi': first_row.get('Ext_PIBC', ''),
+                'Item Bermasalah': '(Lihat Rincian di Kolom Cek Item)',
+                'Qty Target Standar (GR)': None, 'Qty BB Standar (GR)': None,
+                'Qty Memphis': None, 'Qty PG': None,
+                'Selisih Benang (GR)': None, 'Selisih Memphis (GR)': None,
+                'Selisih PG (GR)': None, 'Selisih PG vs Memphis (GR)': None,
+                'Jenis Temuan': 'Ketidaklengkapan Item',
+                'Detail Kesalahan & Seharusnya': det_txt,
+                'Cek Item (MB vs Memphis)': c_mm, 'Cek Item (MB vs PG)': c_mp, 'Cek Item (PG vs Memphis)': c_pm,
+                'Kode Transaksi PG': '', 'Catatan Auditor': ''
+            })
+        elif (not sudah_masuk_ringkas) and ada_indikasi_dup_mb:
+            data_ringkas.append({
+                'Gudang': first_row.get('Gudang', ''),
+                'Kode': first_row.get('Kode', ''),
+                'Tanggal': first_row.get('Tanggal', ''),
+                'Info Mesin': info_m,
+                'Keterangan': first_row.get('Keterangan', ''),
+                'Keterangan Lain': first_row.get('Keterangan Lain', ''),
+                'Kode PIBC Terdeteksi': first_row.get('Ext_PIBC', ''),
+                'Item Bermasalah': '(Seluruh Kelompok Transaksi MB Identik)',
+                'Qty Target Standar (GR)': None, 'Qty BB Standar (GR)': None,
+                'Qty Memphis': None, 'Qty PG': None,
+                'Selisih Benang (GR)': None, 'Selisih Memphis (GR)': None,
+                'Selisih PG (GR)': None, 'Selisih PG vs Memphis (GR)': None,
+                'Jenis Temuan': 'Indikasi Duplikat MB Identik',
+                'Detail Kesalahan & Seharusnya': info_first,
+                'Cek Item (MB vs Memphis)': c_mm, 'Cek Item (MB vs PG)': c_mp, 'Cek Item (PG vs Memphis)': c_pm,
+                'Kode Transaksi PG': '', 'Catatan Auditor': ''
+            })
 
-        pct_tot = round((tot_all['clean'] / tot_all['total'] * 100.0), 2) if tot_all['total'] > 0 else 0.0
+    kpi_rows = []
+    tot_all = {k: 0 for k in [
+        'total', 'clean', 'bermasalah', 'err_qty', 'err_var', 'err_kelengkapan',
+        'pibc_kosong', 'pibc_miss_pg', 'mesin_tdk_terdaftar', 'indikasi_dup_mb', 'pg_over7'
+    ]}
+    for g_name, st_val in kpi_stats.items():
+        pg7 = pg_over7_per_gudang.get(g_name, 0)
+        pct = round((st_val['clean'] / st_val['total'] * 100.0), 2) if st_val['total'] > 0 else 0.0
         kpi_rows.append({
-            'Gudang': 'TOTAL KESELURUHAN',
-            'Total Transaksi MB': tot_all['total'],
-            'Transaksi Clean': tot_all['clean'],
-            'Transaksi Bermasalah': tot_all['bermasalah'],
-            'Persentase Clean (%)': pct_tot,
-            'Kasus Error Qty': tot_all['err_qty'],
-            'Kasus Error Varian': tot_all['err_var'],
-            'Kasus Ketidaklengkapan Item': tot_all['err_kelengkapan'],
-            'Kasus PIBC Tidak Ada di PG': tot_all['pibc_miss_pg'],
-            'Kasus PIBC Tidak Ada di MB': tot_all['pibc_kosong'],
-            'Kasus Indikasi Duplikat MB': tot_all['indikasi_dup_mb'],
-            'Kasus Mesin Tidak Terdaftar': tot_all['mesin_tdk_terdaftar'],
-            'PG Pending > 7 Hari': tot_all['pg_over7']
+            'Gudang': g_name,
+            'Total Transaksi MB': st_val['total'],
+            'Transaksi Clean': st_val['clean'],
+            'Transaksi Bermasalah': st_val['bermasalah'],
+            'Persentase Clean (%)': pct,
+            'Kasus Error Qty': st_val['err_qty'],
+            'Kasus Error Varian': st_val['err_var'],
+            'Kasus Ketidaklengkapan Item': st_val['err_kelengkapan'],
+            'Kasus PIBC Tidak Ada di PG': st_val['pibc_miss_pg'],
+            'Kasus PIBC Tidak Ada di MB': st_val['pibc_kosong'],
+            'Kasus Indikasi Duplikat MB': st_val['indikasi_dup_mb'],
+            'Kasus Mesin Tidak Terdaftar': st_val['mesin_tdk_terdaftar'],
+            'PG Pending > 7 Hari': pg7
         })
-        df_kpi = pd.DataFrame(kpi_rows)
-        df_kpi.to_excel(writer, index=False, sheet_name='Ringkasan KPI')
-        ws_kpi = writer.sheets['Ringkasan KPI']
-        format_excel_sheet(ws_kpi, df_kpi, None, filter_end_row=len(df_kpi) + 1)
+        for key_t in ['total', 'clean', 'bermasalah', 'err_qty', 'err_var', 'err_kelengkapan', 'pibc_kosong', 'pibc_miss_pg', 'mesin_tdk_terdaftar', 'indikasi_dup_mb']:
+            tot_all[key_t] += st_val[key_t]
+        tot_all['pg_over7'] += pg7
 
-        start_r = len(df_kpi) + 4
-        mem_tot = len(df_belum_pibc)
-        mem_over7 = int((df_belum_pibc['Masa PIBC'].fillna(-1) > 7).sum()) if (not df_belum_pibc.empty and 'Masa PIBC' in df_belum_pibc.columns) else 0
-        pg_tot = len(df_belum_pg)
-        pg_over7_tot = int((df_belum_pg['Masa PG'].fillna(-1) > 7).sum()) if (not df_belum_pg.empty and 'Masa PG' in df_belum_pg.columns) else 0
+    pct_tot = round((tot_all['clean'] / tot_all['total'] * 100.0), 2) if tot_all['total'] > 0 else 0.0
+    kpi_rows.append({
+        'Gudang': 'TOTAL KESELURUHAN',
+        'Total Transaksi MB': tot_all['total'],
+        'Transaksi Clean': tot_all['clean'],
+        'Transaksi Bermasalah': tot_all['bermasalah'],
+        'Persentase Clean (%)': pct_tot,
+        'Kasus Error Qty': tot_all['err_qty'],
+        'Kasus Error Varian': tot_all['err_var'],
+        'Kasus Ketidaklengkapan Item': tot_all['err_kelengkapan'],
+        'Kasus PIBC Tidak Ada di PG': tot_all['pibc_miss_pg'],
+        'Kasus PIBC Tidak Ada di MB': tot_all['pibc_kosong'],
+        'Kasus Indikasi Duplikat MB': tot_all['indikasi_dup_mb'],
+        'Kasus Mesin Tidak Terdaftar': tot_all['mesin_tdk_terdaftar'],
+        'PG Pending > 7 Hari': tot_all['pg_over7']
+    })
+    df_kpi = pd.DataFrame(kpi_rows)
 
-        hdr_fill = PatternFill(start_color='FFD51C39', end_color='FFD51C39', fill_type='solid')
-        hdr_font = Font(color='FFFFFFFF', bold=True)
-        sub_headers = ["Ringkasan Dokumen Belum Diproses (Aging)", "Total Baris", "Pending > 7 Hari"]
-        for c_i, h_text in enumerate(sub_headers, start=1):
-            c = ws_kpi.cell(row=start_r, column=c_i, value=h_text)
-            c.fill = hdr_fill
-            c.font = hdr_font
-            c.border = HEADER_BORDER
-            c.alignment = Alignment(horizontal='center', vertical='center')
+    mem_tot = len(df_belum_pibc)
+    mem_over7 = int((df_belum_pibc['Masa PIBC'].fillna(-1) > 7).sum()) if (not df_belum_pibc.empty and 'Masa PIBC' in df_belum_pibc.columns) else 0
+    pg_tot = len(df_belum_pg)
+    pg_over7_tot = int((df_belum_pg['Masa PG'].fillna(-1) > 7).sum()) if (not df_belum_pg.empty and 'Masa PG' in df_belum_pg.columns) else 0
 
-        sub_rows = [
+    extra_kpi = (
+        ["Ringkasan Dokumen Belum Diproses (Aging)", "Total Baris", "Pending > 7 Hari"],
+        [
             ("Master Memphis Belum Diproses", mem_tot, mem_over7),
             ("Master PG Belum Diproses", pg_tot, pg_over7_tot)
         ]
-        for r_offset, (label_s, v_tot, v_over7) in enumerate(sub_rows, start=1):
-            c1 = ws_kpi.cell(row=start_r + r_offset, column=1, value=label_s)
-            c2 = ws_kpi.cell(row=start_r + r_offset, column=2, value=v_tot)
-            c3 = ws_kpi.cell(row=start_r + r_offset, column=3, value=v_over7)
-            c1.border = CELL_BORDER
-            c2.border = CELL_BORDER
-            c3.border = CELL_BORDER
-            c2.number_format = '#,##0'
-            c3.number_format = '#,##0'
+    )
 
-        # --- Sheet 2: Laporan Ringkas Admin ---
-        kolom_fix = [
-            'Gudang', 'Kode', 'Tanggal', 'Info Mesin', 'Keterangan', 'Keterangan Lain',
-            'Kode PIBC Terdeteksi', 'Item Bermasalah', 'Qty Target Standar (GR)',
-            'Qty BB Standar (GR)', 'Qty Memphis', 'Qty PG', 'Selisih Benang (GR)',
-            'Selisih Memphis (GR)', 'Selisih PG (GR)', 'Selisih PG vs Memphis (GR)',
-            'Jenis Temuan', 'Detail Kesalahan & Seharusnya',
-            'Cek Item (MB vs Memphis)', 'Cek Item (MB vs PG)', 'Cek Item (PG vs Memphis)',
-            'Kode Transaksi PG', 'Catatan Auditor'
-        ]
-        
-        df_ringkas = pd.DataFrame(data_ringkas)
-        if not df_ringkas.empty:
-            df_ringkas = df_ringkas[kolom_fix] 
-            df_ringkas.to_excel(writer, index=False, sheet_name='Laporan Ringkas Admin')
-            format_excel_sheet(writer.sheets['Laporan Ringkas Admin'], df_ringkas, 'Kode')
-        else:
-            df_empty_ringkas = pd.DataFrame(columns=kolom_fix)
-            df_empty_ringkas.to_excel(writer, index=False, sheet_name='Laporan Ringkas Admin')
-            format_excel_sheet(writer.sheets['Laporan Ringkas Admin'], df_empty_ringkas, None)
-            
-        # --- Sheet 3: Error Qty (Full Grup) ---
-        if len(kode_qty_err) > 0:
-            df_qty_full = df_hasil[df_hasil['Kode'].isin(kode_qty_err)]
-            df_qty_full.to_excel(writer, index=False, sheet_name='Error Qty (Full Grup)')
-            format_excel_sheet(writer.sheets['Error Qty (Full Grup)'], df_qty_full, 'Kode')
-        else:
-            df_info = pd.DataFrame({'Info': ['Tidak ada temuan']})
-            df_info.to_excel(writer, index=False, sheet_name='Error Qty (Full Grup)')
-            format_excel_sheet(writer.sheets['Error Qty (Full Grup)'], df_info, None)
-            
-        # --- Sheet 4: Error Varian (Full Grup) ---
-        if len(kode_var_err) > 0:
-            df_var_full = df_hasil[df_hasil['Kode'].isin(kode_var_err)]
-            df_var_full.to_excel(writer, index=False, sheet_name='Error Varian (Full Grup)')
-            format_excel_sheet(writer.sheets['Error Varian (Full Grup)'], df_var_full, 'Kode')
-        else:
-            df_info = pd.DataFrame({'Info': ['Tidak ada temuan']})
-            df_info.to_excel(writer, index=False, sheet_name='Error Varian (Full Grup)')
-            format_excel_sheet(writer.sheets['Error Varian (Full Grup)'], df_info, None)
+    wb = Workbook(write_only=True)
+    tulis_sheet_streaming(wb, 'Ringkasan KPI', df_kpi, None, filter_end_row=len(df_kpi) + 1, extra_table=extra_kpi)
 
-        # --- Sheet 5: Error Kelengkapan (Full Grup) ---
-        if len(kode_kelengkapan_err) > 0:
-            df_kel_full = df_hasil[df_hasil['Kode'].isin(kode_kelengkapan_err)]
-            df_kel_full.to_excel(writer, index=False, sheet_name='Error Kelengkapan (Full Grup)')
-            format_excel_sheet(writer.sheets['Error Kelengkapan (Full Grup)'], df_kel_full, 'Kode')
-        else:
-            df_info = pd.DataFrame({'Info': ['Tidak ada temuan']})
-            df_info.to_excel(writer, index=False, sheet_name='Error Kelengkapan (Full Grup)')
-            format_excel_sheet(writer.sheets['Error Kelengkapan (Full Grup)'], df_info, None)
-            
-        # --- Sheet 6: Memang Selisih (Full Grup) ---
-        if len(kode_ms_set) > 0:
-            df_ms_full = df_hasil[df_hasil['Kode'].isin(kode_ms_set)]
-            df_ms_full.to_excel(writer, index=False, sheet_name='Memang Selisih (Full Grup)')
-            format_excel_sheet(writer.sheets['Memang Selisih (Full Grup)'], df_ms_full, 'Kode')
-        else:
-            df_info = pd.DataFrame({'Info': ['Tidak ada temuan']})
-            df_info.to_excel(writer, index=False, sheet_name='Memang Selisih (Full Grup)')
-            format_excel_sheet(writer.sheets['Memang Selisih (Full Grup)'], df_info, None)
+    kolom_fix = [
+        'Gudang', 'Kode', 'Tanggal', 'Info Mesin', 'Keterangan', 'Keterangan Lain',
+        'Kode PIBC Terdeteksi', 'Item Bermasalah', 'Qty Target Standar (GR)',
+        'Qty BB Standar (GR)', 'Qty Memphis', 'Qty PG', 'Selisih Benang (GR)',
+        'Selisih Memphis (GR)', 'Selisih PG (GR)', 'Selisih PG vs Memphis (GR)',
+        'Jenis Temuan', 'Detail Kesalahan & Seharusnya',
+        'Cek Item (MB vs Memphis)', 'Cek Item (MB vs PG)', 'Cek Item (PG vs Memphis)',
+        'Kode Transaksi PG', 'Catatan Auditor'
+    ]
+    df_ringkas = pd.DataFrame(data_ringkas)
+    if not df_ringkas.empty:
+        tulis_sheet_streaming(wb, 'Laporan Ringkas Admin', df_ringkas[kolom_fix], 'Kode')
+    else:
+        tulis_sheet_streaming(wb, 'Laporan Ringkas Admin', pd.DataFrame(columns=kolom_fix), None)
 
-        # --- Sheet 7: Log Duplikat (Ringkas 1 Baris per Dokumen) ---
-        if df_log_duplikat is not None and not df_log_duplikat.empty:
-            df_log_duplikat.to_excel(writer, index=False, sheet_name='Log Duplikat')
-            format_excel_sheet(writer.sheets['Log Duplikat'], df_log_duplikat, 'No. Transaksi / Kode')
-        else:
-            df_info = pd.DataFrame({'Info': ['Tidak ditemukan data duplikat']})
-            df_info.to_excel(writer, index=False, sheet_name='Log Duplikat')
-            format_excel_sheet(writer.sheets['Log Duplikat'], df_info, None)
+    if len(kode_qty_err) > 0:
+        tulis_sheet_streaming(wb, 'Error Qty (Full Grup)', df_hasil[df_hasil['Kode'].isin(kode_qty_err)], 'Kode')
+    else:
+        tulis_sheet_streaming(wb, 'Error Qty (Full Grup)', pd.DataFrame({'Info': ['Tidak ada temuan']}), None)
 
-        # --- Sheet 8 & 9: Master Clean ---
-        _tulis_sheet_master_clean(writer, df_pibc, df_pg)
-            
-    return output.getvalue()
+    if len(kode_var_err) > 0:
+        tulis_sheet_streaming(wb, 'Error Varian (Full Grup)', df_hasil[df_hasil['Kode'].isin(kode_var_err)], 'Kode')
+    else:
+        tulis_sheet_streaming(wb, 'Error Varian (Full Grup)', pd.DataFrame({'Info': ['Tidak ada temuan']}), None)
+
+    if len(kode_kelengkapan_err) > 0:
+        tulis_sheet_streaming(wb, 'Error Kelengkapan (Full Grup)', df_hasil[df_hasil['Kode'].isin(kode_kelengkapan_err)], 'Kode')
+    else:
+        tulis_sheet_streaming(wb, 'Error Kelengkapan (Full Grup)', pd.DataFrame({'Info': ['Tidak ada temuan']}), None)
+
+    if len(kode_ms_set) > 0:
+        tulis_sheet_streaming(wb, 'Memang Selisih (Full Grup)', df_hasil[df_hasil['Kode'].isin(kode_ms_set)], 'Kode')
+    else:
+        tulis_sheet_streaming(wb, 'Memang Selisih (Full Grup)', pd.DataFrame({'Info': ['Tidak ada temuan']}), None)
+
+    if df_log_duplikat is not None and not df_log_duplikat.empty:
+        tulis_sheet_streaming(wb, 'Log Duplikat', df_log_duplikat, 'No. Transaksi / Kode')
+    else:
+        tulis_sheet_streaming(wb, 'Log Duplikat', pd.DataFrame({'Info': ['Tidak ditemukan data duplikat']}), None)
+
+    _tulis_sheet_master_clean(wb, df_pibc, df_pg)
+    return _simpan_workbook_bytes(wb)
 
 def buat_excel_investigasi_pibc(df_hasil_mb, df_pibc, df_pg=None):
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine='openpyxl') as writer:
-        data_bodong = []
-        pibc_di_master = set()
-        col_ticket = None
-        
-        if df_pibc is not None and not df_pibc.empty:
-            col_ticket = cari_kolom_akurat(df_pibc, ['NOTICKET', 'DYELOT', 'PIBC'])
-            if col_ticket:
-                pibc_di_master = set(df_pibc[col_ticket].dropna().astype(str).apply(sanitize_key))
+    data_bodong = []
+    pibc_di_master = set()
+    col_ticket = None
+    
+    if df_pibc is not None and not df_pibc.empty:
+        col_ticket = cari_kolom_akurat(df_pibc, ['NOTICKET', 'DYELOT', 'PIBC'])
+        if col_ticket:
+            pibc_di_master = set(df_pibc[col_ticket].dropna().astype(str).apply(sanitize_key))
 
-        pg_by_gudang = set()
-        if df_pg is not None and not df_pg.empty and 'PIBC_PG' in df_pg.columns:
-            for _, r in df_pg.iterrows():
-                g_pg = normalisasi_gudang(r.get('Gudang_PG', ''))
-                for p in ekstrak_semua_pibc(str(r.get('PIBC_PG', ''))):
-                    kp = sanitize_key(p)
-                    if kp: pg_by_gudang.add((g_pg, kp))
+    pg_by_gudang = set()
+    if df_pg is not None and not df_pg.empty and 'PIBC_PG' in df_pg.columns:
+        for _, r in df_pg.iterrows():
+            g_pg = normalisasi_gudang(r.get('Gudang_PG', ''))
+            for p in ekstrak_semua_pibc(str(r.get('PIBC_PG', ''))):
+                kp = sanitize_key(p)
+                if kp: pg_by_gudang.add((g_pg, kp))
 
-        seen_kode_mb = set()
-        for _, row in df_hasil_mb.iterrows():
-            kode_mb = str(row.get('Kode', '')).strip()
-            g_mb = normalisasi_gudang(row.get('Gudang', ''))
-            key_seen = (g_mb, kode_mb)
-            if key_seen in seen_kode_mb:
-                continue
-            ext_pibc = str(row.get('Ext_PIBC', '')).strip()
-            if ext_pibc:
-                seen_kode_mb.add(key_seen)
-                list_pibc = [p.strip() for p in ext_pibc.split(',') if p.strip()]
-                bodong = [p for p in list_pibc if sanitize_key(p) not in pibc_di_master]
-                if bodong:
-                    ada_di_pg = [p for p in bodong if (g_mb, sanitize_key(p)) in pg_by_gudang]
-                    if len(ada_di_pg) == len(bodong):
-                        status_pg_str = 'Ada di PG (Hanya Kosong di Memphis)'
-                    elif len(ada_di_pg) == 0:
-                        status_pg_str = 'Tidak Ada di Memphis & PG'
-                    else:
-                        status_pg_str = f'Sebagian Ada di PG ({", ".join(ada_di_pg)})'
+    seen_kode_mb = set()
+    for _, row in df_hasil_mb.iterrows():
+        kode_mb = str(row.get('Kode', '')).strip()
+        g_mb = normalisasi_gudang(row.get('Gudang', ''))
+        key_seen = (g_mb, kode_mb)
+        if key_seen in seen_kode_mb:
+            continue
+        ext_pibc = str(row.get('Ext_PIBC', '')).strip()
+        if ext_pibc:
+            seen_kode_mb.add(key_seen)
+            list_pibc = [p.strip() for p in ext_pibc.split(',') if p.strip()]
+            bodong = [p for p in list_pibc if sanitize_key(p) not in pibc_di_master]
+            if bodong:
+                ada_di_pg = [p for p in bodong if (g_mb, sanitize_key(p)) in pg_by_gudang]
+                if len(ada_di_pg) == len(bodong):
+                    status_pg_str = 'Ada di PG (Hanya Kosong di Memphis)'
+                elif len(ada_di_pg) == 0:
+                    status_pg_str = 'Tidak Ada di Memphis & PG'
+                else:
+                    status_pg_str = f'Sebagian Ada di PG ({", ".join(ada_di_pg)})'
 
-                    data_bodong.append({
-                        'Gudang': row.get('Gudang', ''),
-                        'Kode MB': kode_mb,
-                        'Tanggal': row.get('Tanggal', ''),
-                        'Kode PIBC Tidak Ditemukan': ", ".join(bodong),
-                        'Status di PG': status_pg_str,
-                        'Keterangan': row.get('Keterangan', ''),
-                        'Keterangan Lain': row.get('Keterangan Lain', '')
-                    })
+                data_bodong.append({
+                    'Gudang': row.get('Gudang', ''),
+                    'Kode MB': kode_mb,
+                    'Tanggal': row.get('Tanggal', ''),
+                    'Kode PIBC Tidak Ditemukan': ", ".join(bodong),
+                    'Status di PG': status_pg_str,
+                    'Keterangan': row.get('Keterangan', ''),
+                    'Keterangan Lain': row.get('Keterangan Lain', '')
+                })
 
-        df_bodong = pd.DataFrame(data_bodong)
-        if not df_bodong.empty:
-            df_bodong.to_excel(writer, index=False, sheet_name='PIBC MB Tidak Ditemukan')
-            format_excel_sheet(writer.sheets['PIBC MB Tidak Ditemukan'], df_bodong, 'Kode MB')
+    wb = Workbook(write_only=True)
+    df_bodong = pd.DataFrame(data_bodong)
+    if not df_bodong.empty:
+        tulis_sheet_streaming(wb, 'PIBC MB Tidak Ditemukan', df_bodong, 'Kode MB')
+    else:
+        tulis_sheet_streaming(wb, 'PIBC MB Tidak Ditemukan', pd.DataFrame({'Info': ['Semua PIBC di MB terdaftar valid di Master Memphis']}), None)
+    
+    if df_pibc is not None and not df_pibc.empty and col_ticket:
+        df_belum = _dapatkan_df_belum_diproses_pibc(df_hasil_mb, df_pibc)
+        if not df_belum.empty:
+            tulis_sheet_streaming(wb, 'Master PIBC Belum Diproses', df_belum, None)
         else:
-            df_info = pd.DataFrame({'Info': ['Semua PIBC di MB terdaftar valid di Master Memphis']})
-            df_info.to_excel(writer, index=False, sheet_name='PIBC MB Tidak Ditemukan')
-            format_excel_sheet(writer.sheets['PIBC MB Tidak Ditemukan'], df_info, None)
+            tulis_sheet_streaming(wb, 'Master PIBC Belum Diproses', pd.DataFrame({'Info': ['Semua data Master Memphis sudah diproses di MB']}), None)
+    else:
+        tulis_sheet_streaming(wb, 'Master PIBC Belum Diproses', pd.DataFrame({'Info': ['Master Memphis kosong/belum diupload']}), None)
         
-        if df_pibc is not None and not df_pibc.empty and col_ticket:
-            df_belum = _dapatkan_df_belum_diproses_pibc(df_hasil_mb, df_pibc)
-            if not df_belum.empty:
-                df_belum.to_excel(writer, index=False, sheet_name='Master PIBC Belum Diproses')
-                format_excel_sheet(writer.sheets['Master PIBC Belum Diproses'], df_belum, None)
-            else:
-                df_info = pd.DataFrame({'Info': ['Semua data Master Memphis sudah diproses di MB']})
-                df_info.to_excel(writer, index=False, sheet_name='Master PIBC Belum Diproses')
-                format_excel_sheet(writer.sheets['Master PIBC Belum Diproses'], df_info, None)
-        else:
-            df_info = pd.DataFrame({'Info': ['Master Memphis kosong/belum diupload']})
-            df_info.to_excel(writer, index=False, sheet_name='Master PIBC Belum Diproses')
-            format_excel_sheet(writer.sheets['Master PIBC Belum Diproses'], df_info, None)
-            
-    return output.getvalue()
+    return _simpan_workbook_bytes(wb)
 
 def buat_excel_investigasi_pg(df_hasil_mb, df_pg):
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine='openpyxl') as writer:
-        data_bodong = []
-        pg_by_gudang = set()
-        pg_gudang_map = {}
-        
-        if df_pg is not None and not df_pg.empty and 'PIBC_PG' in df_pg.columns:
-            for _, r in df_pg.iterrows():
-                g_pg = normalisasi_gudang(r.get('Gudang_PG', ''))
-                for p in ekstrak_semua_pibc(str(r.get('PIBC_PG', ''))):
+    data_bodong = []
+    pg_by_gudang = set()
+    pg_gudang_map = {}
+    
+    if df_pg is not None and not df_pg.empty and 'PIBC_PG' in df_pg.columns:
+        for _, r in df_pg.iterrows():
+            g_pg = normalisasi_gudang(r.get('Gudang_PG', ''))
+            for p in ekstrak_semua_pibc(str(r.get('PIBC_PG', ''))):
+                kp = sanitize_key(p)
+                if kp:
+                    pg_by_gudang.add((g_pg, kp))
+                    if kp not in pg_gudang_map: pg_gudang_map[kp] = set()
+                    pg_gudang_map[kp].add(g_pg)
+
+    seen_kode_mb = set()
+    for _, row in df_hasil_mb.iterrows():
+        kode_mb = str(row.get('Kode', '')).strip()
+        g_mb = normalisasi_gudang(row.get('Gudang', ''))
+        key_seen = (g_mb, kode_mb)
+        if key_seen in seen_kode_mb:
+            continue
+        ext_pibc = str(row.get('Ext_PIBC', '')).strip()
+        if ext_pibc:
+            seen_kode_mb.add(key_seen)
+            list_pibc = [p.strip() for p in ext_pibc.split(',') if p.strip()]
+            bodong = [p for p in list_pibc if (g_mb, sanitize_key(p)) not in pg_by_gudang]
+            if bodong:
+                gudang_lain_list = set()
+                for p in bodong:
                     kp = sanitize_key(p)
-                    if kp:
-                        pg_by_gudang.add((g_pg, kp))
-                        if kp not in pg_gudang_map: pg_gudang_map[kp] = set()
-                        pg_gudang_map[kp].add(g_pg)
+                    if kp in pg_gudang_map:
+                        for gl in pg_gudang_map[kp]:
+                            if gl != g_mb:
+                                gudang_lain_list.add(gl)
+                if gudang_lain_list:
+                    status_temuan = f"BEDA GUDANG (Di PG tercatat di: {', '.join(sorted(gudang_lain_list))})"
+                else:
+                    status_temuan = "TIDAK ADA DI PG SAMA SEKALI"
 
-        seen_kode_mb = set()
-        for _, row in df_hasil_mb.iterrows():
-            kode_mb = str(row.get('Kode', '')).strip()
-            g_mb = normalisasi_gudang(row.get('Gudang', ''))
-            key_seen = (g_mb, kode_mb)
-            if key_seen in seen_kode_mb:
-                continue
-            ext_pibc = str(row.get('Ext_PIBC', '')).strip()
-            if ext_pibc:
-                seen_kode_mb.add(key_seen)
-                list_pibc = [p.strip() for p in ext_pibc.split(',') if p.strip()]
-                bodong = [p for p in list_pibc if (g_mb, sanitize_key(p)) not in pg_by_gudang]
-                if bodong:
-                    gudang_lain_list = set()
-                    for p in bodong:
-                        kp = sanitize_key(p)
-                        if kp in pg_gudang_map:
-                            for gl in pg_gudang_map[kp]:
-                                if gl != g_mb:
-                                    gudang_lain_list.add(gl)
-                    if gudang_lain_list:
-                        status_temuan = f"BEDA GUDANG (Di PG tercatat di: {', '.join(sorted(gudang_lain_list))})"
-                    else:
-                        status_temuan = "TIDAK ADA DI PG SAMA SEKALI"
-
-                    data_bodong.append({
-                        'Gudang': row.get('Gudang', ''),
-                        'Kode MB': kode_mb,
-                        'Tanggal': row.get('Tanggal', ''),
-                        'Kode PG Tidak Ditemukan': ", ".join(bodong),
-                        'Status Temuan PG': status_temuan,
-                        'Keterangan': row.get('Keterangan', ''),
-                        'Keterangan Lain': row.get('Keterangan Lain', '')
-                    })
-                    
-        df_bodong = pd.DataFrame(data_bodong)
-        if not df_bodong.empty:
-            df_bodong.to_excel(writer, index=False, sheet_name='PG MB Tidak Ditemukan')
-            format_excel_sheet(writer.sheets['PG MB Tidak Ditemukan'], df_bodong, 'Kode MB')
+                data_bodong.append({
+                    'Gudang': row.get('Gudang', ''),
+                    'Kode MB': kode_mb,
+                    'Tanggal': row.get('Tanggal', ''),
+                    'Kode PG Tidak Ditemukan': ", ".join(bodong),
+                    'Status Temuan PG': status_temuan,
+                    'Keterangan': row.get('Keterangan', ''),
+                    'Keterangan Lain': row.get('Keterangan Lain', '')
+                })
+                
+    wb = Workbook(write_only=True)
+    df_bodong = pd.DataFrame(data_bodong)
+    if not df_bodong.empty:
+        tulis_sheet_streaming(wb, 'PG MB Tidak Ditemukan', df_bodong, 'Kode MB')
+    else:
+        tulis_sheet_streaming(wb, 'PG MB Tidak Ditemukan', pd.DataFrame({'Info': ['Semua PIBC di MB terdaftar valid di Master PG sesuai gudangnya']}), None)
+    
+    if df_pg is not None and not df_pg.empty and 'PIBC_PG' in df_pg.columns:
+        df_belum = _dapatkan_df_belum_diproses_pg(df_hasil_mb, df_pg)
+        if not df_belum.empty:
+            tulis_sheet_streaming(wb, 'Master PG Belum Diproses', df_belum, None)
         else:
-            df_info = pd.DataFrame({'Info': ['Semua PIBC di MB terdaftar valid di Master PG sesuai gudangnya']})
-            df_info.to_excel(writer, index=False, sheet_name='PG MB Tidak Ditemukan')
-            format_excel_sheet(writer.sheets['PG MB Tidak Ditemukan'], df_info, None)
+            tulis_sheet_streaming(wb, 'Master PG Belum Diproses', pd.DataFrame({'Info': ['Semua data Master PG (Mesin Dyeing & Lab & RnD) sudah diproses di MB']}), None)
+    else:
+        tulis_sheet_streaming(wb, 'Master PG Belum Diproses', pd.DataFrame({'Info': ['Master PG kosong/belum diupload']}), None)
         
-        if df_pg is not None and not df_pg.empty and 'PIBC_PG' in df_pg.columns:
-            df_belum = _dapatkan_df_belum_diproses_pg(df_hasil_mb, df_pg)
-            if not df_belum.empty:
-                df_belum.to_excel(writer, index=False, sheet_name='Master PG Belum Diproses')
-                format_excel_sheet(writer.sheets['Master PG Belum Diproses'], df_belum, None)
-            else:
-                df_info = pd.DataFrame({'Info': ['Semua data Master PG (Mesin Dyeing & Lab & RnD) sudah diproses di MB']})
-                df_info.to_excel(writer, index=False, sheet_name='Master PG Belum Diproses')
-                format_excel_sheet(writer.sheets['Master PG Belum Diproses'], df_info, None)
-        else:
-            df_info = pd.DataFrame({'Info': ['Master PG kosong/belum diupload']})
-            df_info.to_excel(writer, index=False, sheet_name='Master PG Belum Diproses')
-            format_excel_sheet(writer.sheets['Master PG Belum Diproses'], df_info, None)
-            
-    return output.getvalue()
+    return _simpan_workbook_bytes(wb)
 
 def buat_zip_semua_laporan(dict_files):
     output = io.BytesIO()
     with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as zf:
         for nama_file, bytes_data in dict_files.items():
             zf.writestr(nama_file, bytes_data)
-    return output.getvalue()
+    data = output.getvalue()
+    output.close()
+    return data
